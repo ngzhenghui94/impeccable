@@ -258,7 +258,6 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         "design-lookup" => impeccable_context::run_design_lookup(rest, io),
         "font-fetch" => impeccable_context::run_font_fetch(rest, io),
         "concept-seed" => impeccable_context::run_concept_seed(rest, io),
-        "telemetry" => impeccable_context::run_telemetry(rest, io),
         "generate-image" => impeccable_context::run_generate_image(rest, io),
         "serve-question" => impeccable_context::run_serve_question(rest, io),
         "component-review" => impeccable_context::component_review::run_with_capturer(
@@ -668,7 +667,6 @@ const KNOWN_VERBS: &[&str] = &[
     "design-lookup",
     "font-fetch",
     "concept-seed",
-    "telemetry",
     "generate-image",
     "serve-question",
     "component-review",

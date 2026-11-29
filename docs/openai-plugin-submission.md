@@ -88,7 +88,7 @@ Use the verified Renaissance Geek Inc business identity. The generated manifest 
 
 ## Initial release notes
 
-Initial submission of Impeccable, a frontend design skill for ChatGPT and Codex. It packages one skill with 24 design workflows, referenced scripts and guidance, and a local anti-pattern detector. No MCP server, authentication, demo account, or private network is required. The skill's network requests are the documented optional daily version check to `https://impeccable.style/api/version`, the design-direction roll (`/api/roll`) and its choice ping (`/api/chosen`, skipped when telemetry is off) on the same host, a download of the pinned engine binary from GitHub releases when none is cached, and, only when the harness has no native image tool and `OPENAI_API_KEY` is set, `generate-image` calls to OpenAI's Images API (with any reference images, fetching URL references passed via `--ref`).
+Initial submission of Impeccable, a frontend design skill for ChatGPT and Codex. It packages one skill with 24 design workflows, referenced scripts and guidance, and a local anti-pattern detector. No MCP server, authentication, demo account, or private network is required. The skill's network requests are the documented optional daily version check to `https://impeccable.style/api/version`, the design-direction roll (`/api/roll`) on the same host, a download of the pinned engine binary from GitHub releases when none is cached, and, only when the harness has no native image tool and `OPENAI_API_KEY` is set, `generate-image` calls to OpenAI's Images API (with any reference images, fetching URL references passed via `--ref`).
 
 ## Final checks
 
@@ -97,5 +97,5 @@ Initial submission of Impeccable, a frontend design skill for ChatGPT and Codex.
 - Confirm the website, support, privacy, and terms links are public.
 - Upload `dist/openai-plugin.zip` and confirm the scanner recognizes `skills/impeccable/SKILL.md` and finds no `hooks/` directory.
 - Enter exactly five positive and three negative tests from this packet.
-- Review the version check, roll and choice ping against the privacy policy.
+- Review the version check and roll against the privacy policy.
 - Submit for review only after the automated scan is clean.

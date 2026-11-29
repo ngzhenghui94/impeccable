@@ -231,7 +231,7 @@ The folders that hold decision-round state (`.impeccable/questions/`, `.impeccab
 
 **Something broken?** `/impeccable doctor` finds stale context files, unused settings, and broken hooks. [Fix setup problems](https://impeccable.style/docs/doctor).
 
-**Telemetry.** When a new design starts, the skill fetches a set of visual directions from the impeccable.style catalog. Turning telemetry off doesn't stop that request; it stops the anonymous record of which directions were shown and which one you picked, which is how the catalog learns what works. Your project name, files, code, and `PRODUCT.md` are never sent. Disable telemetry with `npx impeccable telemetry off`, `DO_NOT_TRACK=1`, or `"telemetry": false` in `.impeccable/config.json` for the whole project. The full list of what is sent is on the [privacy page](https://impeccable.style/privacy).
+**Network.** When a new design starts, the skill fetches a set of visual directions from the impeccable.style catalog. That request carries the scope, mode, re-roll round and a random seed key the deal is made from. Nothing reports which direction you picked, and your project name, files, code, and `PRODUCT.md` are never sent.
 
 ## Community
 

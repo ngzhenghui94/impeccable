@@ -7566,3 +7566,12 @@ Every static-HTML finding reported `line: 0`, so a finding on a long single-file
 - SARIF (`detect-sarif`): the result gains `region.startLine: 1` (more than a line number).
 - Cursor denial (`hbe-html-engine`, more than a line number): the denial names `L1`, and its denial counter key reads `low-contrast:1` instead of `low-contrast:0`.
 - Every other moved case (`detect-fixture-{json,text}-*-html`, `detect-config-*`, `detect-design-blue-*`, `detect-hard-offset-shadow-*`, `detect-ignore-globstar-directory-boundary-json`, `detect-github`, `hook-edit-html-fresh`, `hook-config-max-findings-1`): line numbers only.
+
+## Recorded 2026-11-29: the anonymous usage telemetry is gone
+
+Product decision (user request: remove all telemetry). The choice ping (`/api/chosen`, from the agent's `concept-seed --kind` rerun and from the decision page), the `X-Impeccable-Client` and `X-Impeccable-Telemetry` headers on `/api/roll`, the seed ledger's per-round records, and the `impeccable telemetry` verb are removed. Decision-page cards no longer declare `kind` or `catalogId`: those fields existed only so the page could name the winning card in its ping, and nothing rendered from them.
+
+- `cli-help`: the `telemetry off|on|status` line is gone; nothing else moves.
+- `question-schema`: the example payload drops every `kind` and `catalogId`, and the schema note drops the sentences that required them and said the page sends the ping from them.
+- `seed-ping-flags-retired` (new, replaces `seed-chosen-telemetry-off`, `seed-kind-assigned-telemetry-off`, `seed-chosen-bad-kind`, `seed-chosen-no-id-challenger`, `seed-chosen-api-unreachable`): `concept-seed` with `--kind`, `--chosen` or `--option` prints `choice ping retired: nothing was sent` and exits 0 with no roll and no files, so a rerun from older skill text cannot replace the roll record.
+- `question-update-card-identity-missing`: deleted with the check it pinned.

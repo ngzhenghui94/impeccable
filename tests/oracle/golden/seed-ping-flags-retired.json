@@ -1,5 +1,5 @@
 {
-  "stdout": "choice ping skipped\n",
+  "stdout": "choice ping retired: nothing was sent\n",
   "stderr": "",
   "exit": 0,
   "signal": null,
