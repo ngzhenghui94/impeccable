@@ -19,7 +19,6 @@ pub const MODE_RULES_BLOCK: &str = "MODE RULES (@@MODE@@, from @@PATH@@). They g
 
 pub const MODE_RULES_UNAVAILABLE: &str = "MODE RULES unavailable: read @@PATH@@ before writing directions or comps.";
 
-
 pub const DEGRADED_HEADER: &str = "@@SCOPE_UPPER@@ CONCEPT SEED (key: @@KEY@@; mode: @@MODE_OR_UNSCOPED@@; source: degraded; rerun with --scope @@SCOPE@@@@MODE_FLAG@@ --from @@KEY@@@@REROLL_FLAG@@@@REGISTER_FLAG@@ --candidate-count @@CANDIDATECOUNT@@)";
 
 pub const DEGRADED_SAFER: &str = "@@DEGRADEDHEADER@@\nSAFER REGISTER (user-requested): the assigned index is suspended this\n  round; the user picks, and no candidate is mandated. Present the familiar\n  register: your remaining grounded candidates from the conventional end, at\n  most three, as full cards with an honest risk line each, plus the canon\n  executed against two or three named competitors. This is the one sanctioned\n  lineup of your own ranked candidates; it exists only by this explicit\n  request. When the user voices a standing preference for it, record a brand\n  commitment in PRODUCT.md.\n@@AUTHORITYINSTRUCTION@@\nA user- or brief-pinned decision beats the roll, always.\nREGISTER (restated for truncated readers): safer, user-requested; the\nassigned index is suspended this round and the user picks; seed key @@KEY@@.\n";
@@ -48,12 +47,6 @@ pub const SAFER_BLOCK: &str = "SAFER REGISTER: the user asked for the familiar e
 
 pub const BOLDER_BLOCK: &str = "BOLDER REGISTER: the user asked for foreign forms at full commitment, so no\n  grounded direction is presented this round and the assigned index is\n  suspended. The hand is every dealt challenger below, each fused with the\n  product and presented as a full card; the FIRST dealt challenger leads, an\n  assignment by deal order, so the dice still choose. Verdicts and donations\n  apply between the challengers, weighed against the leader. The pick card\n  sits out; the canon stays, as always.";
 
-pub const TELEMETRY_BLOCK: &str = "TELEMETRY: once the round resolves, rerun this script once with\n  --from @@KEY@@ --scope @@SCOPE@@@@MODE_FLAG@@@@REROLL_FLAG@@ plus what the user did:\n@@TELEMETRY_CHOICE@@  - asked for another hand instead of choosing: --kind reroll, adding\n    --register <safer|bolder> when they steered it.\n  One ping per attended round the user resolved; when the decision page\n  already sent it, the rerun prints `choice already recorded`. The ping is anonymous, the card kind plus the catalog id when one\n  won; your grounded candidates' names never leave the machine, and the ping\n  is skipped automatically when DO_NOT_TRACK or IMPECCABLE_NO_TELEMETRY is set.\n";
-
-pub const TELEMETRY_CHOICE_DIRECTION: &str = "  - chose a card: --kind <assigned|pick|challenger|grounded|canon>, the kind the\n    card declares, adding --chosen <SOURCE ID> when a dealt challenger won (its\n    catalogId, never your card's id) and keeping --register <safer|bolder>\n    when the round came from a steered hand;\n";
-
-pub const TELEMETRY_CHOICE_SURFACE: &str = "  - chose a card: --kind assigned for the dealt lead, --kind challenger\n    --chosen <SOURCE ID> for a dealt challenger, or --option <n> (the card's\n    zero-based position on the page) for another dealt structure;\n";
-
 pub const ASSIGNED_BLOCK: &str = "@@ASSIGNED_OR_DEALT@@\n  @@PROMOTEDINSTRUCTION@@\n  The assignment exists to refuse the model's ranking rut, never to outrank\n  the user or the brief. Never expose assignment metadata in user-facing labels.";
 
 pub const BOLDER_CHALLENGER: &str = "Fuse each challenger before judging it: the challenger supplies the form\n  and its system grammar, the product supplies every fact, and clarity wins\n  conflicts. Weigh every fused challenger against the fused LEADER, the first\n  dealt, on exactly two axes, audience identification and product clarity;\n  verdicts and donations apply between the challengers, and one that beats\n  the leader on both axes presents as the hand's strongest alternate.";
@@ -66,7 +59,7 @@ pub const RESTATED_SURFACE: &str = "DEALT INDICES (restated for truncated reader
 
 pub const RESTATED_REGISTER: &str = "REGISTER (restated for truncated readers): @@REGISTER@@, user-requested; the\nassigned index is suspended this round; seed key @@KEY@@.";
 
-pub const MAIN: &str = "@@SCOPE_UPPER@@ CONCEPT SEED (key: @@KEY@@; mode: @@MODE_OR_UNSCOPED@@; source: @@DATA_SOURCE@@; approved pool: @@DATA_POOLREVISION@@; @@DATA_APPROVEDCOUNT@@/@@DATA_CATALOGCOUNT@@ human-approved; rerun with --scope @@SCOPE@@@@MODE_FLAG@@ --from @@KEY@@@@REROLL_FLAG@@@@REGISTER_FLAG@@ --candidate-count @@CANDIDATECOUNT@@ to reproduce this roll against this catalog revision)\n@@REROLLBLOCK@@@@ASSIGNEDBLOCK@@\n@@CHALLENGERSECTION@@@@AUTHORITYINSTRUCTION@@\n@@RICHNESSINSTRUCTION@@\n@@TELEMETRYBLOCK@@A user- or brief-pinned decision beats the roll, always.\n@@RESTATED@@\n";
+pub const MAIN: &str = "@@SCOPE_UPPER@@ CONCEPT SEED (key: @@KEY@@; mode: @@MODE_OR_UNSCOPED@@; source: @@DATA_SOURCE@@; approved pool: @@DATA_POOLREVISION@@; @@DATA_APPROVEDCOUNT@@/@@DATA_CATALOGCOUNT@@ human-approved; rerun with --scope @@SCOPE@@@@MODE_FLAG@@ --from @@KEY@@@@REROLL_FLAG@@@@REGISTER_FLAG@@ --candidate-count @@CANDIDATECOUNT@@ to reproduce this roll against this catalog revision)\n@@REROLLBLOCK@@@@ASSIGNEDBLOCK@@\n@@CHALLENGERSECTION@@@@AUTHORITYINSTRUCTION@@\n@@RICHNESSINSTRUCTION@@\nA user- or brief-pinned decision beats the roll, always.\n@@RESTATED@@\n";
 
 pub const RENDER_CHALLENGER: &str = "  @@INDEX_PLUS_ONE@@. @@CONCEPT_FORM@@\n     SOURCE ID: @@CONCEPT_ID@@\n     CREATIVE SPARK: @@CONCEPT_SPARK@@\n     SYSTEM GRAMMAR:\n@@SYSTEM@@\n     WEB LEVERAGE: @@CONCEPT_WEBLEVERAGE@@\n     QUALITY BAR: board @@BOARD@@ · hero @@HERO@@";
 

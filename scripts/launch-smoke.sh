@@ -58,7 +58,7 @@ trap cleanup EXIT
 mkdir -p "$H/home" "$H/bin" "$H/repo"
 # A clean person: a fresh home, no agent configuration, no opt-outs, no CI.
 export HOME="$H/home" IMPECCABLE_ACCOUNT_URL="$ISSUER" IMPECCABLE_NO_UPDATE_CHECK=1
-export IMPECCABLE_QUESTION_DISABLED=1 IMPECCABLE_TELEMETRY_CHANNEL=test
+export IMPECCABLE_QUESTION_DISABLED=1
 unset CI IMPECCABLE_HOME IMPECCABLE_AGENTS_HOME IMPECCABLE_BIN IMPECCABLE_PRO DO_NOT_TRACK IMPECCABLE_NO_TELEMETRY
 # The CLI's own sign-in wait matches the 10 minutes the prompt promises.
 export IMPECCABLE_LOGIN_TIMEOUT=600

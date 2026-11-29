@@ -3506,9 +3506,6 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 return 1;
             }
         }
-        if direction.is_some() && arg(argv, "kind").is_some() {
-            io.out("choice ping skipped\n");
-        }
         let _ = std::fs::remove_file(abs(io, &format!("{BUILD_DIR}/pending.json")));
         let build_path = read_build_path(io);
         if direction.is_some() && comp.is_none() && build_path.as_deref() == Some("code") {

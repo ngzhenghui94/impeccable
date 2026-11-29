@@ -35,6 +35,8 @@ pub fn finding(id: &str, artifact: &str, path: Option<String>, severity: &'stati
     Finding { id: id.to_string(), artifact: artifact.to_string(), path, severity, summary, fix }
 }
 
+// `telemetry` is retired and read by nothing; it stays known so an old
+// `"telemetry": false` never surfaces as an unknown key.
 const KNOWN_CONFIG_KEYS: [&str; 11] =
     ["hook", "detector", "updateCheck", "stalenessCheck", "projectRoots", "buildPath", "browser", "telemetry", "reports", "$schema", "version"];
 const BUILD_PATH_VALUES: [&str; 2] = ["comp", "code"];

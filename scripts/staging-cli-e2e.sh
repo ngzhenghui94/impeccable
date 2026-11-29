@@ -35,7 +35,7 @@ H=$(mktemp -d "${TMPDIR:-/tmp}/impeccable-staging-e2e.XXXXXX")
 login_pid=""
 cleanup() { if [ -n "$login_pid" ]; then kill "$login_pid" 2>/dev/null; wait "$login_pid" 2>/dev/null; fi; rm -rf "$H"; }
 trap cleanup EXIT
-export IMPECCABLE_HOME="$H/home" IMPECCABLE_ACCOUNT_URL="$ISSUER" IMPECCABLE_TELEMETRY_CHANNEL=test
+export IMPECCABLE_HOME="$H/home" IMPECCABLE_ACCOUNT_URL="$ISSUER"
 export IMPECCABLE_NO_UPDATE_CHECK=1 IMPECCABLE_QUESTION_DISABLED=1
 # The file credential store on every OS, so the sibling section can copy a sign-in.
 export IMPECCABLE_CREDENTIAL_STORE=file
