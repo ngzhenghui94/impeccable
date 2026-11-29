@@ -330,9 +330,7 @@ export function buildInvocation(c, { impl, bin, ws, isolatedHome }) {
     NO_COLOR: '1',
     FORCE_COLOR: '0',
     IMPECCABLE_NO_UPDATE_CHECK: '1',
-    IMPECCABLE_NO_TELEMETRY: '1',
     IMPECCABLE_NO_TASTE: '1',
-    DO_NOT_TRACK: '1',
     // Seed references are salted per user; a pinned salt keeps goldens stable.
     IMPECCABLE_SEED_SALT: 'oracle',
     ...(c.isolateHome === false ? {} : { HOME: isolatedHome, USERPROFILE: isolatedHome, CLAUDE_CONFIG_DIR: '' }),

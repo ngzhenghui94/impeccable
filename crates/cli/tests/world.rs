@@ -26,7 +26,6 @@ fn run(env: &HashMap<String, String>, cwd: &Path, args: &[&str]) -> Output {
         .envs(env)
         .env("IMPECCABLE_NO_STALENESS_CHECK", "1")
         .env("IMPECCABLE_NO_UPDATE_CHECK", "1")
-        .env("IMPECCABLE_NO_TELEMETRY", "1")
         .current_dir(cwd)
         .stdin(Stdio::null());
     for key in ["PATH", "SystemRoot", "TEMP", "TMP"] {

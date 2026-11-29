@@ -19,25 +19,12 @@ pub struct Knobs {
     pub entitled: bool,
     pub access_ttl: u64,
     pub omit_token_scope: bool,
-    /// Design health switched on: `scopes_supported` lists `health:write`
-    /// and the two `/cli/v1/health` routes answer (404 otherwise).
-    pub health: bool,
-    pub setup: bool,
-    pub setup_denied: bool,
     pub taste: bool,
     pub taste_denied: bool,
-    pub foundations: bool,
-    pub foundations_denied: bool,
-    pub design: bool,
-    pub design_denied: bool,
-    pub critiques: bool,
-    pub critiques_denied: bool,
     /// `scopes_supported` lists `worlds:read`.
     pub worlds: bool,
     /// The service's CLI sign-in also serves /mcp (`impeccable_cli_mcp`), listing the MCP scopes.
     pub cli_mcp: bool,
-    /// The grant lacks `health:write` (the person unchecked it): uploads 403.
-    pub health_denied: bool,
     /// Extra routes, answered before the built-in ones:
     /// `(method, path) -> (status, headers, body)`.
     pub routes: HashMap<(String, String), (u16, Vec<(String, String)>, Vec<u8>)>,
@@ -67,26 +54,12 @@ impl Gate {
 #[derive(Default)]
 pub struct Record {
     pub hits: HashMap<String, usize>,
-    pub taste_calls: Vec<serde_json::Value>,
     pub taste_reads: Vec<(String, Option<String>)>,
     pub revoked: Vec<String>,
     /// The `scope` of each authorize request.
     pub scopes: Vec<String>,
-    /// Each health upload that passed the service's checks.
-    pub scans: Vec<serde_json::Value>,
-    pub foundations: Vec<serde_json::Value>,
-    pub critiques: Vec<serde_json::Value>,
-    pub captures: Vec<serde_json::Value>,
-    capture_reservations: HashMap<String, (String, usize, bool)>,
-    /// Each prototype record, as `POST /cli/v1/prototypes` parsed it.
-    pub prototypes: Vec<serde_json::Value>,
-    /// Each body the service refused, with why.
-    pub refused: Vec<(String, serde_json::Value)>,
-    pub forgets: usize,
-    pub setups: Vec<serde_json::Value>,
     /// The `Impeccable-Project` header of each setup read (`GET /cli/v1/setup`).
     pub setup_projects: Vec<Option<String>>,
-    pub designs: Vec<serde_json::Value>,
     /// The query of each browser landing on Your setup.
     pub setup_landings: Vec<String>,
     /// The query of each `GET /cli/v1/agents`.
@@ -306,9 +279,6 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
     if path == "/cli/v1/taste" {
         record.lock().unwrap().taste_reads.push((query.to_string(), headers.get("if-none-match").cloned()));
     }
-    if path == "/cli/v1/taste/calls" {
-        record.lock().unwrap().taste_calls.push(serde_json::from_slice(&body).unwrap());
-    }
     let q: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
         .collect();
@@ -337,69 +307,6 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
         }
     } else {
         match (method.as_str(), path) {
-            ("POST", _) if path.starts_with("/cli/v1/critiques/") && path.contains("/captures") => {
-                let (enabled, denied) = {
-                    let k = knobs.lock().unwrap();
-                    (k.critiques, k.critiques_denied)
-                };
-                let mut r = record.lock().unwrap();
-                if !enabled {
-                    (404, vec![], vec![])
-                } else if !bearer.as_ref().is_some_and(|t| r.access.contains(t)) {
-                    (401, vec![], vec![])
-                } else if denied || !r.has_scope(bearer.as_deref(), "critiques:write") {
-                    (403, vec![], vec![])
-                } else if method == "POST" && path == "/cli/v1/critiques/captures" {
-                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    assert_eq!(v.as_object().unwrap().len(), 3);
-                    assert_eq!(v["contentType"], "image/webp");
-                    let hash = v["sha256"].as_str().unwrap();
-                    assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-                    let bytes = v["bytes"].as_u64().unwrap() as usize;
-                    assert!((12..=300 * 1024).contains(&bytes));
-                    let held = r.capture_reservations.iter().find(|(_, (h, _, done))| h == hash && *done).map(|(k, _)| k.clone());
-                    if let Some(key) = held {
-                        json(200, serde_json::json!({"key": key}))
-                    } else {
-                        let key = format!("frame-{}", r.capture_reservations.len());
-                        r.capture_reservations.insert(key.clone(), (hash.to_string(), bytes, false));
-                        json(200, serde_json::json!({"key": key, "uploadUrl": format!("{issuer}/cli/v1/critiques/captures/{key}")}))
-                    }
-                } else if path.starts_with("/cli/v1/critiques/captures/") {
-                    let key = path.strip_prefix("/cli/v1/critiques/captures/").unwrap();
-                    let (hash, size, done) = r.capture_reservations.get_mut(key).expect("reserved key");
-                    assert_eq!(headers.get("content-type").map(String::as_str), Some("image/webp"));
-                    assert_eq!(headers["content-length"].parse::<usize>().unwrap(), body.len());
-                    assert_eq!(*size, body.len());
-                    assert!(body.len() <= 300 * 1024 && body.len() >= 12);
-                    assert_eq!(&body[..4], b"RIFF");
-                    assert_eq!(&body[8..12], b"WEBP");
-                    assert_eq!(*hash, sha256_hex(&body));
-                    *done = true;
-                    json(200, serde_json::json!({"key": key}))
-                } else {
-                    let id = path.strip_prefix("/cli/v1/critiques/").unwrap().strip_suffix("/captures").unwrap();
-                    if !r.critiques.iter().any(|c| c["critiqueId"] == id) {
-                        json(404, serde_json::json!({}))
-                    } else {
-                        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                        assert_eq!(v.as_object().unwrap().len(), 1);
-                        let captures = v["captures"].as_array().unwrap();
-                        assert!((1..=8).contains(&captures.len()));
-                        for c in captures {
-                            assert!(c.as_object().unwrap().keys().all(|k| ["key", "viewport", "width", "height", "label"].contains(&k.as_str())));
-                            assert!(r.capture_reservations.get(c["key"].as_str().unwrap()).is_some_and(|(_, _, done)| *done));
-                            assert!(matches!(c["viewport"].as_str(), Some("desktop" | "phone")));
-                            assert!(c["width"].as_u64().is_some_and(|n| n > 0));
-                            assert!(c["height"].as_u64().is_some_and(|n| n > 0));
-                            if let Some(label) = c.get("label") { assert!(label.as_str().is_some_and(|s| !s.is_empty())); }
-                            r.captures.push(c.clone());
-                        }
-                        json(200, serde_json::json!({"attached": captures.len()}))
-                    }
-                }
-            }
-
             ("GET", "/.well-known/oauth-authorization-server") => json(
                 200,
                 serde_json::json!({
@@ -412,12 +319,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                     "scopes_supported": ({
                         let k = knobs.lock().unwrap();
                         let mut scopes = vec!["account:read", "rules:read"];
-                        if k.health { scopes.push("health:write"); }
-                        if k.setup { scopes.push("setup:write"); }
-                        if k.foundations { scopes.push("foundations:write"); }
                         if k.taste { scopes.push("taste:read"); }
-                        if k.design { scopes.push("design:write"); }
-                        if k.critiques { scopes.push("critiques:write"); }
                         if k.worlds { scopes.push("worlds:read"); }
                         if k.cli_mcp {
                             for s in ["needs-you:read", "needs-you:write", "personas:read", "personas:write", "taste:read", "taste:write", "journeys:start", "artifacts:write"] {
@@ -438,12 +340,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                     let k = knobs.lock().unwrap();
                     scope.split_whitespace().all(|s| match s {
                         "account:read" | "rules:read" => true,
-                        "health:write" => k.health,
-                        "critiques:write" => k.critiques,
-                        "setup:write" => k.setup,
-                        "foundations:write" => k.foundations,
                         "taste:read" => k.taste || k.cli_mcp,
-                        "design:write" => k.design,
                         "worlds:read" => k.worlds,
                         "needs-you:read" | "needs-you:write" | "personas:read" | "personas:write" | "taste:write" | "journeys:start" | "artifacts:write" => k.cli_mcp,
                         _ => false,
@@ -471,12 +368,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                             scope
                                 .split_whitespace()
                                 .filter(|s| match *s {
-                                    "health:write" => !k.health_denied,
-                                    "setup:write" => !k.setup_denied,
-                                    "foundations:write" => !k.foundations_denied,
                                     "taste:read" => !k.taste_denied,
-                                    "design:write" => !k.design_denied,
-                                    "critiques:write" => !k.critiques_denied,
                                     _ => true,
                                 })
                                 .collect::<Vec<_>>()
@@ -517,289 +409,6 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         200,
                         serde_json::json!({ "pro": false, "reason": "not_entitled" }),
                     )
-                }
-            }
-            ("POST", "/cli/v1/setup/reports" | "/cli/v1/setup/forget") => {
-                let k = knobs.lock().unwrap();
-                if !k.setup {
-                    (404, vec![], vec![])
-                } else if !bearer
-                    .as_ref()
-                    .is_some_and(|t| record.lock().unwrap().access.contains(t))
-                {
-                    (401, vec![], vec![])
-                } else if k.setup_denied
-                    || !record
-                        .lock()
-                        .unwrap()
-                        .has_scope(bearer.as_deref(), "setup:write")
-                {
-                    (403, vec![], vec![])
-                } else {
-                    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    if path.ends_with("reports") {
-                        record.lock().unwrap().setups.push(body);
-                    }
-                    json(200, serde_json::json!({"forgot":true,"outcome":"recorded"}))
-                }
-            }
-            ("POST", "/cli/v1/foundations") => {
-                if !knobs.lock().unwrap().foundations {
-                    (404, vec![], vec![])
-                } else if !bearer
-                    .as_ref()
-                    .is_some_and(|t| record.lock().unwrap().access.contains(t))
-                {
-                    (401, vec![], vec![])
-                } else if !bearer
-                    .as_ref()
-                    .and_then(|t| {
-                        let r = record.lock().unwrap();
-                        r.grant_of
-                            .get(t)
-                            .and_then(|g| r.grant_scopes.get(g))
-                            .cloned()
-                    })
-                    .is_some_and(|s| s.split_whitespace().any(|s| s == "foundations:write"))
-                {
-                    (403, vec![], vec![])
-                } else {
-                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    // Exactly the contract's keys; `label` is optional (pristine#4721).
-                    let keys: std::collections::BTreeSet<&str> =
-                        v.as_object().unwrap().keys().map(String::as_str).collect();
-                    let required: std::collections::BTreeSet<&str> = [
-                        "version",
-                        "scanId",
-                        "repoKey",
-                        "scannedAt",
-                        "productType",
-                        "items",
-                    ]
-                    .into();
-                    assert!(
-                        keys.is_superset(&required) && keys.len() <= required.len() + 2,
-                        "{keys:?}"
-                    );
-                    assert!(
-                        keys.iter().all(|k| required.contains(k) || ["label", "place"].contains(k)),
-                        "{keys:?}"
-                    );
-                    assert_eq!(v["version"], 1);
-                    assert_eq!(v["scanId"].as_str().unwrap().len(), 36);
-                    assert_eq!(v["repoKey"].as_str().unwrap().len(), 64);
-                    assert!(v["productType"].is_null());
-                    assert!(v["scannedAt"].as_str().unwrap().ends_with('Z'));
-                    assert!(parse_label(v.get("label")).is_ok() && parse_place(v.get("place")).is_ok(), "{v}");
-                    // The service refuses the whole upload over one unknown id.
-                    for (id, state) in v["items"].as_object().unwrap() {
-                        assert!(FOUNDATION_IDS.contains(&id.as_str()), "{id}");
-                        assert!(
-                            ["checked", "failing", "covered"].contains(&state.as_str().unwrap()),
-                            "{state}"
-                        );
-                    }
-                    record.lock().unwrap().foundations.push(v);
-                    json(
-                        200,
-                        serde_json::json!({"outcome":"recorded", "inPlace":0, "failing":1}),
-                    )
-                }
-            }
-            ("POST", "/cli/v1/design") => {
-                let k = knobs.lock().unwrap();
-                if !k.design {
-                    (404, vec![], vec![])
-                } else if k.design_denied
-                    || !record
-                        .lock()
-                        .unwrap()
-                        .has_scope(bearer.as_deref(), "design:write")
-                {
-                    (403, vec![], vec![])
-                } else if !bearer
-                    .as_ref()
-                    .is_some_and(|t| record.lock().unwrap().access.contains(t))
-                {
-                    (401, vec![], vec![])
-                } else {
-                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    assert!(v.as_object().unwrap().keys().all(|k| [
-                        "version",
-                        "uploadId",
-                        "repoKey",
-                        "changedAt",
-                        "text",
-                        "sidecar",
-                        "label",
-                        "place"
-                    ]
-                    .contains(&k.as_str())));
-                    assert_eq!(v["version"], 1);
-                    assert_eq!(v["repoKey"].as_str().unwrap().len(), 64);
-                    assert_eq!(v["uploadId"].as_str().unwrap().len(), 36);
-                    assert_eq!(v["changedAt"].as_str().unwrap().len(), 24);
-                    if let Err(field) = parse_place(v.get("place")) {
-                        record.lock().unwrap().refused.push((field.into(), v));
-                        json(400, serde_json::json!({"error":"invalid_request", "field":field}))
-                    } else if parse_label(v.get("label")).is_err() {
-                        record.lock().unwrap().refused.push(("label".into(), v));
-                        json(
-                            400,
-                            serde_json::json!({"error":"invalid_request", "field":"label"}),
-                        )
-                    } else {
-                        let text = v["text"].as_str().unwrap();
-                        assert!(
-                            !text.trim().is_empty() && !text.contains('\0') && text.len() <= 65536
-                        );
-                        assert!(body.len() <= 160 * 1024);
-                        record.lock().unwrap().designs.push(v);
-                        json(
-                            200,
-                            serde_json::json!({"outcome":"recorded", "masked":false}),
-                        )
-                    }
-                }
-            }
-            ("POST", "/cli/v1/critiques" | "/cli/v1/critiques/forget" | "/cli/v1/prototypes") => {
-                let k = knobs.lock().unwrap();
-                if !k.critiques {
-                    (404, vec![], vec![])
-                } else if !bearer
-                    .as_ref()
-                    .is_some_and(|t| record.lock().unwrap().access.contains(t))
-                {
-                    (401, vec![], vec![])
-                } else if k.critiques_denied
-                    || !record
-                        .lock()
-                        .unwrap()
-                        .has_scope(bearer.as_deref(), "critiques:write")
-                {
-                    (403, vec![], vec![])
-                } else if path.ends_with("/forget") {
-                    json(200, serde_json::json!({"forgot": 1}))
-                } else if path.ends_with("/prototypes") {
-                    // As the service parses it: these keys only, nothing of the variants.
-                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    let o = v.as_object().unwrap();
-                    assert!(o.keys().all(|k| ["prototypeId", "target", "repoKey", "variants", "createdAt"].contains(&k.as_str())), "{v}");
-                    assert_eq!(v["prototypeId"].as_str().unwrap().split('-').map(str::len).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
-                    assert!((1..=24).contains(&v["variants"].as_u64().unwrap()));
-                    assert!(v["createdAt"].as_str().unwrap().ends_with('Z'));
-                    let mut r = record.lock().unwrap();
-                    let repeat = r.prototypes.iter().any(|p| p["prototypeId"] == v["prototypeId"]);
-                    r.prototypes.push(v);
-                    json(200, serde_json::json!({"outcome": if repeat { "repeat" } else { "recorded" }}))
-                } else {
-                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    let allowed = [
-                        "version",
-                        "critiqueId",
-                        "createdAt",
-                        "target",
-                        "title",
-                        "repoKey",
-                        "label",
-                        "place",
-                        "branch",
-                        "headSha",
-                        "pr",
-                        "score",
-                        "na",
-                        "heuristics",
-                        "counts",
-                        "body",
-                        "kind",
-                    ];
-                    assert!(v
-                        .as_object()
-                        .unwrap()
-                        .keys()
-                        .all(|k| allowed.contains(&k.as_str())));
-                    assert_eq!(v["version"], 1);
-                    let na = v["na"].as_array().unwrap();
-                    let max = v["score"]["max"].as_u64().unwrap();
-                    // As the service parses it: an audit is out of 20 with nothing n/a.
-                    match v.get("kind").and_then(|k| k.as_str()) {
-                        Some("audit") => assert!(max == 20 && na.is_empty()),
-                        None => assert_eq!(max, 4 * (10 - na.len() as u64)),
-                        Some(other) => panic!("unknown kind {other}"),
-                    }
-                    assert!(v["score"]["total"].as_u64().unwrap() <= max);
-                    for k in ["p0", "p1"] {
-                        assert!(v["counts"][k].as_u64().unwrap() <= 100);
-                    }
-                    let text = v["body"].as_str().unwrap();
-                    assert!(!text.trim().is_empty() && text.len() <= 65536 && !text.contains('\0'));
-                    let id = v["critiqueId"].as_str().unwrap();
-                    assert_eq!(
-                        id.split('-').map(str::len).collect::<Vec<_>>(),
-                        [8, 4, 4, 4, 12]
-                    );
-                    if let Err(field) = parse_critique_label(&v) {
-                        record.lock().unwrap().refused.push((field.into(), v));
-                        json(
-                            400,
-                            serde_json::json!({"error": "invalid_request", "field": field}),
-                        )
-                    } else {
-                        let n = {
-                            let mut r = record.lock().unwrap();
-                            r.critiques.push(v);
-                            r.critiques.len()
-                        };
-                        // As the service answers while the critiques page is served.
-                        json(200, serde_json::json!({"outcome": "recorded", "url": format!("{issuer}/app/-/critiques?report=fake{n}")}))
-                    }
-                }
-            }
-            ("POST", "/cli/v1/health/scans" | "/cli/v1/health/forget") => {
-                let k = knobs.lock().unwrap();
-                let authorized = bearer
-                    .as_ref()
-                    .is_some_and(|t| record.lock().unwrap().access.contains(t));
-                if !k.health {
-                    (404, vec![], vec![])
-                } else if !authorized {
-                    (401, vec![], vec![])
-                } else if k.health_denied
-                    || !record
-                        .lock()
-                        .unwrap()
-                        .has_scope(bearer.as_deref(), "health:write")
-                {
-                    (
-                        403,
-                        vec![(
-                            "www-authenticate".into(),
-                            r#"Bearer error="insufficient_scope", scope="health:write""#.into(),
-                        )],
-                        vec![],
-                    )
-                } else if path.ends_with("/forget") {
-                    record.lock().unwrap().forgets += 1;
-                    json(200, serde_json::json!({ "forgot": 1 }))
-                } else {
-                    let v: serde_json::Value =
-                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-                    match parse_scan(&v) {
-                        Ok(()) => {
-                            record.lock().unwrap().scans.push(v);
-                            json(
-                                200,
-                                serde_json::json!({ "outcome": "recorded", "new": null, "fixed": null }),
-                            )
-                        }
-                        Err(field) => {
-                            record.lock().unwrap().refused.push((field.to_string(), v));
-                            json(
-                                400,
-                                serde_json::json!({ "error": "invalid_request", "field": field }),
-                            )
-                        }
-                    }
                 }
             }
             _ => (404, vec![], vec![]),
@@ -1008,185 +617,3 @@ impl Fake {
         );
     }
 }
-
-fn parse_critique_label(body: &serde_json::Value) -> Result<(), &'static str> {
-    if let Some(key) = body.get("repoKey").filter(|v| !v.is_null()) {
-        if !key.as_str().is_some_and(|s| {
-            s.len() == 64
-                && s.bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        }) {
-            return Err("repoKey");
-        }
-    }
-    if parse_label(body.get("label"))?.is_some() && body.get("repoKey").is_none_or(|v| v.is_null())
-    {
-        return Err("label");
-    }
-    // Where a local critique ran (REN-2377): each refused by its own name, each only with repoKey.
-    let keyed = body.get("repoKey").is_some_and(|v| !v.is_null());
-    if let Some(b) = body.get("branch") {
-        let ok = b.as_str().is_some_and(|b| (1..=255).contains(&b.chars().count()) && !b.chars().any(char::is_control));
-        if !ok || !keyed { return Err("branch"); }
-    }
-    if let Some(h) = body.get("headSha") {
-        let ok = h.as_str().is_some_and(|h| matches!(h.len(), 40 | 64) && h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
-        if !ok || !keyed { return Err("headSha"); }
-    }
-    if let Some(n) = body.get("pr") {
-        if !n.as_u64().is_some_and(|n| n >= 1) || !keyed { return Err("pr"); }
-    }
-    parse_place(body.get("place"))?;
-    Ok(())
-}
-
-/// The service's `parseScan` (pristine src/health/payload.ts, REN-1559 v1),
-/// ported so a body it would refuse fails a test here first. The clock
-/// window is left out: tests don't control the CLI's clock.
-pub fn parse_scan(b: &serde_json::Value) -> Result<(), &'static str> {
-    use serde_json::Value;
-    let hex = |s: &str, n: usize| {
-        s.len() == n
-            && s.bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    };
-    let count = |v: &Value| v.as_u64().is_some_and(|n| n <= 1_000_000);
-    let o = b.as_object().ok_or("not an object")?;
-    const KEYS: &[&str] = &[
-        "version",
-        "scanId",
-        "repoKey",
-        "streamKey",
-        "scannedAt",
-        "coverage",
-        "rulesetId",
-        "fingerprintVersion",
-        "engineVersion",
-        "filesScanned",
-        "findings",
-        "advisory",
-        "rules",
-        "fingerprints",
-        "truncated",
-        "label",
-        "place",
-    ];
-    if o.keys().any(|k| !KEYS.contains(&k.as_str())) {
-        return Err("unknown field");
-    }
-    if b["version"] != 1 { return Err("version"); }
-    if b["coverage"] != "full" { return Err("coverage"); }
-    let id = b["scanId"].as_str().ok_or("scanId")?;
-    let parts: Vec<&str> = id.split('-').collect();
-    if parts.iter().map(|p| p.len()).collect::<Vec<_>>() != [8, 4, 4, 4, 12] || !parts.iter().all(|p| hex(p, p.len())) {
-        return Err("scanId");
-    }
-    for k in ["repoKey", "streamKey", "rulesetId"] {
-        if !b[k].as_str().is_some_and(|s| hex(s, 64)) { return Err("key"); }
-    }
-    let at = b["scannedAt"].as_str().ok_or("scannedAt")?;
-    if at.len() != 24 || !at.ends_with('Z') || &at[10..11] != "T" { return Err("scannedAt"); }
-    if !b["fingerprintVersion"].as_u64().is_some_and(|n| (1..=1000).contains(&n)) { return Err("fingerprintVersion"); }
-    let ev = b["engineVersion"].as_str().ok_or("engineVersion")?;
-    if ev.len() > 64 || ev.split(['-', '+']).next().unwrap().split('.').count() != 3 { return Err("engineVersion"); }
-    for k in ["filesScanned", "findings", "advisory"] {
-        if !count(&b[k]) { return Err("count"); }
-    }
-    let rules = b["rules"].as_object().ok_or("rules")?;
-    if rules.len() > 300 { return Err("rules"); }
-    let (mut f, mut a) = (0, 0);
-    for (id, r) in rules {
-        let ok = !id.is_empty() && id.len() <= 80
-            && id.bytes().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'/' || c == b'-');
-        let r = r.as_object().ok_or("rules")?;
-        if !ok || r.keys().any(|k| k != "findings" && k != "advisory") || !count(&r["findings"]) || !count(&r["advisory"]) {
-            return Err("rules");
-        }
-        f += r["findings"].as_u64().unwrap();
-        a += r["advisory"].as_u64().unwrap();
-    }
-    if Some(f) != b["findings"].as_u64() || Some(a) != b["advisory"].as_u64() { return Err("rules do not sum"); }
-    if b["fingerprints"].is_null() {
-        if b["truncated"] != true { return Err("fingerprints"); }
-    } else {
-        if !(b.get("truncated").is_none() || b["truncated"] == false) { return Err("truncated"); }
-        let fps = b["fingerprints"].as_object().ok_or("fingerprints")?;
-        if fps.len() > 5000 { return Err("fingerprints"); }
-        let mut total = 0;
-        for (fp, n) in fps {
-            if !hex(fp, 32) || !count(n) || n == 0 { return Err("fingerprints"); }
-            total += n.as_u64().unwrap();
-        }
-        if Some(total) != b["findings"].as_u64() {
-            return Err("fingerprints do not sum");
-        }
-    }
-    parse_label(b.get("label"))?;
-    parse_place(b.get("place"))?;
-    if serde_json::to_vec(b).unwrap().len() > 256 * 1024 {
-        return Err("too_large");
-    }
-    Ok(())
-}
-
-/// A repository's place (REN-2313): a label of at most 60 characters.
-pub fn parse_place(value: Option<&serde_json::Value>) -> Result<Option<String>, &'static str> {
-    match parse_label(value) {
-        Ok(Some(p)) if p.chars().count() > 60 => Err("place"),
-        Ok(p) => Ok(p),
-        Err(_) => Err("place"),
-    }
-}
-
-/// The service's shared parseLabel (pristine#4721): reject forbidden characters
-/// before trimming, so a tab or BOM is never repaired into a valid name.
-pub fn parse_label(value: Option<&serde_json::Value>) -> Result<Option<String>, &'static str> {
-    let Some(value) = value.filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    let name = value.as_str().ok_or("label")?;
-    // Unicode Cf, matching the server's property escape. Rust strings cannot
-    // contain lone surrogates (Cs); is_control covers Cc.
-    let format = |c| {
-        matches!(c, '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}'
-        | '\u{890}'..='\u{891}' | '\u{8E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
-        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
-        | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-        | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
-    };
-    if name
-        .chars()
-        .any(|c| matches!(c, '@' | ':' | '/' | '\\') || c.is_control() || format(c))
-    {
-        return Err("label");
-    }
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 100 {
-        return Err("label");
-    }
-    Ok(Some(name.to_string()))
-}
-
-/// The foundations ids the service accepts.
-const FOUNDATION_IDS: &[&str] = &[
-    "design-tokens",
-    "no-generic-ai-patterns",
-    "readable-contrast",
-    "reduced-motion",
-    "app-icons",
-    "not-found-page",
-    "social-previews",
-    "secrets-out-of-repo",
-    "real-packages",
-    "dependency-scanning",
-    "reversible-migrations",
-    "ci-runs-tests",
-    "error-tracking",
-    "infrastructure-as-code",
-    "legal-pages",
-    "readme-runs",
-    "no-giant-files",
-    "current-dependencies",
-];

@@ -51,7 +51,6 @@ pub mod catalog;
 pub mod roll_selection;
 pub mod seed_text;
 pub mod seed_ledger;
-pub mod telemetry;
 pub mod concept_seed;
 pub use concept_seed::run as run_concept_seed;
 pub mod generate_image;

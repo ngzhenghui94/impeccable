@@ -1,10 +1,10 @@
-//! The repo settings page's switches (REN-2056), read and written for the CLI's
-//! detached sync worker. Ids and on/off only: the lines the switches stand for are
+//! The repo settings page's switches (REN-2056), read for the CLI's detached sync
+//! worker, which writes them into this machine's rule files. Ids and on/off only: the lines the switches stand for are
 //! compiled into the engine, so nothing here can put words into a rule file.
 use crate::config::Account;
 use crate::session::Session;
 use impeccable_common::Io;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// What the service holds for this person and repository. `me` is the set the page shows
 /// them (their own switches, falling back to the team's one by one); `None` only from a
@@ -34,8 +34,8 @@ pub(crate) fn parse(body: &Value) -> Option<Remote> {
     Some(Remote { rev: body["rev"].as_u64()?, team: ids(body.get("team")?)?, me, me_set })
 }
 
-/// One sign-in, carried through a whole refresh: the read, any push, and the check
-/// before each write, so a sign-in to another account or a sign-out in between stops
+/// One sign-in, carried through a whole refresh: the read and the check before each
+/// write, so a sign-in to another account or a sign-out in between stops
 /// the refresh instead of crossing accounts.
 pub struct Link {
     account: Account,
@@ -58,8 +58,6 @@ impl Link {
             .is_some_and(|s| s.signed_in && s.login == self.login)
     }
 
-    /// `GET /cli/v1/agents?repo=<key>`, the repository key health uploads use; `None` on
-    /// any failure.
     /// `GET /cli/v1/agents` with no repository: the person's own set, over an all-on team
     /// (REN-2056; a team's set reaches agents through the repository's AGENTS.md).
     pub fn fetch(&mut self) -> Option<Remote> {
@@ -67,28 +65,12 @@ impl Link {
         let body = self.session.call(|c, token| c.get_json(&url, Some(token))).ok()?;
         parse(&body)
     }
-
-    /// `POST /cli/v1/agents/me` with every catalog id on or off; `first` seeds a person
-    /// the service has no set for yet. The new rev, or `None` on any failure.
-    pub fn push(&mut self, catalog: &[&str], on: &[&str], first: bool) -> Option<u64> {
-        if !self.still_current() {
-            return None;
-        }
-        let switches: serde_json::Map<String, Value> =
-            catalog.iter().map(|id| (id.to_string(), json!(on.contains(id)))).collect();
-        let mut body = json!({ "switches": switches });
-        if first {
-            body["first"] = json!(true);
-        }
-        let url = format!("{}/cli/v1/agents/me", self.account.issuer);
-        let answer = self.session.call(|c, token| c.post_json(&url, token, body.clone())).ok()?;
-        answer["rev"].as_u64()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_set_nobody_wrote_reads_as_none_and_junk_reads_as_nothing() {

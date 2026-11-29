@@ -34,8 +34,6 @@ pub enum Backend {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct State {
     #[serde(default)]
-    pub foundations: bool,
-    #[serde(default)]
     pub taste: bool,
     pub schema: u32,
     #[serde(default)]
@@ -229,87 +227,6 @@ impl Store {
         }
     }
 
-    /// Global preference, so this lock is shared across account issuers too.
-    /// Uploads hold it from their final preference check through transmission.
-    pub(crate) fn design_lock_for(home: &Path, wait: Duration) -> Result<Lock, String> {
-        fs::create_dir_all(home).map_err(|e| e.to_string())?;
-        let mut options = fs::OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .no_follow();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options
-            .open(home.join("design.lock"))
-            .map_err(|e| e.to_string())?;
-        let deadline = std::time::Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Lock(file)),
-                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                _ => return Err("another impeccable command is using it; try again".into()),
-            }
-        }
-    }
-    /// The lock around reading and rewriting the upload switches (`uploads.json`), so two changes at once never
-    /// undo each other.
-    pub(crate) fn uploads_lock_for(home: &Path, wait: Duration) -> Result<Lock, String> {
-        fs::create_dir_all(home).map_err(|e| e.to_string())?;
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false).no_follow();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(home.join("uploads.lock")).map_err(|e| e.to_string())?;
-        let deadline = std::time::Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Lock(file)),
-                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                _ => return Err("another impeccable command is using it; try again".into()),
-            }
-        }
-    }
-    pub(crate) fn critique_lock_for(home: &Path, wait: Duration) -> Result<Lock, String> {
-        fs::create_dir_all(home).map_err(|e| e.to_string())?;
-        let mut options = fs::OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .no_follow();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options
-            .open(home.join("critiques.lock"))
-            .map_err(|e| e.to_string())?;
-        let deadline = std::time::Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Lock(file)),
-                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                _ => return Err("critique sync lock unavailable".into()),
-            }
-        }
-    }
 
     pub fn state(&self) -> Option<State> {
         self.try_state().ok().flatten()
@@ -453,7 +370,6 @@ impl Store {
     ) -> Result<(), String> {
         let generation = previous.map(|s| s.generation + 1).unwrap_or(1);
         let tomb = State {
-            foundations: false,
             taste: false,
             scopes: Vec::new(),
             schema: 1,

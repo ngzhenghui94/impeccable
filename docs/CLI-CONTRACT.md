@@ -2454,8 +2454,8 @@ diagnostics; the POSIX wget fallback retains those diagnostics for every failure
 
 - `impeccable status [--json]` reads the account service's one setup read,
   `GET /cli/v1/setup`, with the CLI bearer. When the working directory is in
-  a git repository, its project key (the same SHA-256 the health and critique
-  uploads use) goes along in the `Impeccable-Project` header, never in the
+  a git repository, its project key (the SHA-256 of its normalized `origin`
+  remote, `impeccable_account::repo`) goes along in the `Impeccable-Project` header, never in the
   URL. Text output: `Signed in to <account>.`, then `This project: <name>.`
   (with the repository URL when the service has matched one) for the project
   the service marks `current`, then `Impeccable lines in your agents' rule files:`
@@ -2874,72 +2874,18 @@ order. Pipes and agents never see escape codes.
 one JSON line `{id, name, design_md, sidecar}` on stdout, for an agent to
 merge into an existing design system.
 
-## Setup status
+## Foundations checks (REN-1581)
 
-Exact output strings:
-
-- `Usage: impeccable setup status|on|off|forget`
-- `Setup status: on. This machine reports where Impeccable is installed, once a day.`
-- `Setup status: off.`
-- `Setup status: couldn't save the setting.`
-- `Setup status: off, and what this machine reported was deleted.`
-- `Setup status is off, but deleting what this machine reported couldn't be confirmed. Run impeccable setup forget again.`
-
-`impeccable setup [status|on|off|forget]` controls setup reports independently
-of design health. `status` (the default), `on`, and `off` exit 0 after reading
-or saving the local choice; a failed save exits 1. `forget` turns sync off
-first, then posts `{}` to `/cli/v1/setup/forget`. It exits 0 only after the
-service confirms deletion, otherwise 1 with sync still off.
-
-Sign-in requests `setup:write` only when advertised in `scopes_supported`.
-Only a token response granting that scope enables reports. After sign-in,
-and on normal context, detect, doctor, whoami, agents, skills, install,
-update, or check commands, a detached worker reports at most once per day
-per sign-in and service. Hooks and internal verbs never schedule uploads.
-CI, telemetry opt-outs, and `setup off` suppress them. Unreadable local state
-suppresses uploads. Reporting prints nothing, including with `--json`,
-`--quiet`, and `--github`, and never changes a command's exit code or waits
-for the network. The worker makes one upload with a five-second timeout;
-404 and all other failures are silent and wait until the next daily attempt.
-The daily attempt is claimed before inventory collection, including failed
-probes. Inventory has a five-second deadline that terminates its process
-group or tree, including MCP probes. Controls save their choice independently
-of network work and cancel pending claims. Forget turns sync off before
-requesting deletion; the service's forget fence rejects older reports still
-in flight. A claim cannot use a replacement sign-in's token.
-
-Reports contain only payload v1 fields accepted by SETUP_STATUS: an opaque
-random machine key (a persisted SHA-256 digest of random bytes), a
-report UUID, time, OS, release versions, approved harness skill versions,
-approved installation owners and hook events, instruction presence, and
-MCP, resource and transaction counts. Paths, matchers, commands, server
-names, and unknown owner names are excluded. Unknown installations are
-counted. Local choice, machine key and daily attempts live in
-`$IMPECCABLE_HOME/setup.json`; scope consent is bound to the saved sign-in.
-The hidden `setup-report` worker is an implementation entrypoint and prints
-nothing.
-
-## Foundations sync (REN-1581)
-
-After the same full git-repo `detect` that supplies design health, the CLI sends
-`POST /cli/v1/foundations` when its token grants `foundations:write`. Sign-in
-requests that scope only when OAuth metadata lists it in `scopes_supported`.
-Existing sign-ins without the scope send nothing to this route, and their
-scans don't compute foundations at all.
-
-The v1 body contains only `version`, `scanId`, `repoKey`, `scannedAt`,
-`productType` and `items`, plus an optional `label`: the repo's name by design
-health's label recipe, sent only when the remote supplies a usable one. Scan
-identity, time, repo key and label match design health.
-`productType` is `null`: the detector does not classify products. `items` maps
-only these 18 ids, the ones the service accepts, to `checked` or `failing`
-(`covered` is never sent yet); an item without evidence either way is left out.
+`impeccable foundations` settles what it can of the 18 roadmap items from the
+project's files and the detector, and reports each as `checked` or `failing`
+(`covered` is never reported yet); an item without evidence either way is
+left out. Nothing is sent anywhere.
 
 - Detector classes. Non-advisory built-in `slop` findings establish
   `no-generic-ai-patterns: failing`; `low-contrast` findings establish
   `readable-contrast: failing`. A pass means "none found by the scan" and is
-  sent only where the scan could have found one. Ignores and unresolved styles
-  can't establish a pass: no pass is sent when a UI file carries an inline
+  reported only where the scan could have found one. Ignores and unresolved styles
+  can't establish a pass: no pass is reported when a UI file carries an inline
   ignore, `ignore-values` is set, or (for contrast) a scanned page loads a
   remote stylesheet or any script. Either pass needs at least one file read by the static HTML engine and no other
   non-style file (component or script) left to the regex engine, since low
@@ -2949,19 +2895,19 @@ only these 18 ids, the ones the service accepts, to `checked` or `failing`
   is a git work tree's top: one offline walk, sorted, skipping dependency,
   build and hidden directories, capped at 20,000 files, 100,000 directory
   entries, 6,000 file reads and 512 KiB per file (files over 2 MiB are never
-  read). Past a cap only states a found file proves are sent (a found CI
+  read). Past a cap only states a found file proves are reported (a found CI
   config passes; a missing guard no longer fails). `ci-runs-tests`, `dependency-scanning`, `app-icons`,
   `not-found-page`, `social-previews`, `legal-pages`, `reduced-motion`,
   `design-tokens`, `secrets-out-of-repo`, `error-tracking`,
   `infrastructure-as-code`, `readme-runs`, `no-giant-files` and
   `reversible-migrations`; the checks are documented in that file.
   `app-icons`, `not-found-page`, `social-previews`, `legal-pages` and
-  `error-tracking` are sent only for a web project (an app framework or its config, an HTML entry, markup templates/served pages, or pages/routes UI files;
+  `error-tracking` are reported only for a web project (an app framework or its config, an HTML entry, markup templates/served pages, or pages/routes UI files;
   server dependencies alone do not count, and Rails `config.api_only = true`,
   React Native and Expo are never web), and `not-found-page`
   only for a framework it knows; the framework comes from the root's own
   manifest or config. `secrets-out-of-repo` reads `git ls-files` (a git
-  failure in a repository sends nothing) and each tracked text file whole,
+  failure in a repository reports nothing) and each tracked text file whole,
   up to 256 MiB in all, for well-known key formats (a private key needs its
   body; obvious placeholders with EXAMPLE, a six-character ascending run or
   six repeats don't count) and, in tracked env files other than
@@ -2978,37 +2924,28 @@ only these 18 ids, the ones the service accepts, to `checked` or `failing`
   count. Neither a value nor a path ever leaves the
   machine. Run on a folder inside a repository, `ci-runs-tests` and
   `dependency-scanning` also read the top's config, and `readme-runs` is
-  sent only when the folder has its own README. Web items look where the
+  reported only when the folder has its own README. Web items look where the
   app lives: an Astro `srcDir`/`publicDir`, or the one folder beside the
   root holding a framework config; a layout without any conventional web
-  folder sends nothing for them.
-- `real-packages` and `current-dependencies` need the network and are never sent.
+  folder reports nothing for them.
+- `real-packages` and `current-dependencies` need the network and are never reported.
 
 Project-file evidence for the affected items (comments do not count):
 
 | Item | Checked | Failing or omitted |
 |---|---|---|
-| `ci-runs-tests` | A recognised test command in CI, on push or pull request for GitHub. | Notes-only repos send nothing. Missing CI, checkout/setup alone, or only recognised non-test commands (install, build, lint, format, typecheck, deploy, echo) fails. Any unclassified command sends nothing. |
+| `ci-runs-tests` | A recognised test command in CI, on push or pull request for GitHub. | Notes-only repos report nothing. Missing CI, checkout/setup alone, or only recognised non-test commands (install, build, lint, format, typecheck, deploy, echo) fails. Any unclassified command reports nothing. |
 | `app-icons` | Favicon and large image files in known public folders, including icons/images subfolders, or local image links/manifest entries anywhere. | Missing either fails in a recognised web layout. Source components are not icons. |
 | `social-previews` | `og:image`, `twitter:image`, Nuxt `ogImage`, Next `openGraph.images` (including `generateMetadata`), or a share-image file. | No image fails; `twitter:card` alone is insufficient. |
 | `reduced-motion` | A real reduced-motion guard, or UI without detected motion. | Motion without a guard fails, including Web Animations, Svelte directives, Motion components and Tailwind animation classes. |
 | `design-tokens` | A project colour custom property defined and used through `var()`, or a recognised tokens/theme source. | Twenty hard-coded colours without tokens fails; otherwise omitted. HTML entities, unused colour definitions and third-party variables do not supply evidence. |
-| `readme-runs` | Project install/run commands in README code blocks or spans, with existing package scripts. | Notes-only repos send nothing. Missing commands/scripts fails otherwise. Scaffolding and prose do not count. |
-| `infrastructure-as-code` | Hosting config in the project; `eas.json` for Expo/React Native. | Notes-only repos, package libraries without app evidence and a bare React Native app without `eas.json` send nothing. Missing config fails otherwise, an Expo app without `eas.json` included. |
+| `readme-runs` | Project install/run commands in README code blocks or spans, with existing package scripts. | Notes-only repos report nothing. Missing commands/scripts fails otherwise. Scaffolding and prose do not count. |
+| `infrastructure-as-code` | Hosting config in the project; `eas.json` for Expo/React Native. | Notes-only repos, package libraries without app evidence and a bare React Native app without `eas.json` report nothing. Missing config fails otherwise, an Expo app without `eas.json` included. |
 
 
 
 A detector `failing` wins over a project-file `checked`. The edit hook never
 runs any of this.
-
-This follows `health off`, CI and telemetry opt-outs, including both the working
-directory and scanned root. Hooks and partial scans never upload. The request
-has a two-second deadline and no retries. Every successful upload names its
-Foundations page; failures print one `Not saved to Impeccable:` line with a next
-step. A failure leaves the health request, detect output and exit code intact.
-Design health notices are also suppressed for `--json` (including `-json`),
-`--quiet` and `--github`. The saved sync choice is rechecked between requests,
-so `health off` during a foundations upload prevents the health upload.
 
 ## `foundations [path] [--json]`
 
@@ -3027,9 +2964,8 @@ current-dependencies; scale: infrastructure-as-code), a one-line reason and
 locations, never the value; for `no-giant-files`, up to five files with their
 line counts. A folder with no files prints `Nothing to check yet: ...`.
 `--json` prints `{"items": {id: state}, "next": id | null}` and nothing else.
-Exit 0; 1 for an unknown option or a missing folder. After printing, a
-signed-in CLI uploads the scan exactly as a full `detect` does (design health
-and foundations sync, same opt-outs, `--json` keeps notices off stderr).
+Exit 0; 1 for an unknown option or a missing folder. `--quiet` and `--github`
+are accepted and change nothing.
 
 ## `install` ends with the sign-in offer
 
@@ -3040,9 +2976,8 @@ yes). No prints `Later: npx impeccable login`. Install's own output and exit cod
 are unchanged by the offer and by everything after it.
 
 A yes runs `login`'s sign-in (its lines included). After a fresh sign-in, in
-order: the setup report is scheduled; the MCP server is added for each coding
-agent `loop connect` finds (an entry already there is kept); the repository's
-first scan runs as after `login`; then, on macOS when the setup answer's
+order: the MCP server is added for each coding agent `loop connect` finds (an
+entry already there is kept); then, on macOS when the setup answer's
 `plan.tier` is not `free` and Loop isn't installed, `Install Loop? [Y/n]`, and
 a yes runs `loop install --connect`. With Loop already installed, agents not
 yet connected to it are offered as after `login`. Install ends with the setup
@@ -3057,257 +2992,7 @@ again: npx impeccable login --force` and the Pro line `whoami` prints, or, when 
 service cannot be reached, `Already signed in to {account}. Couldn't reach it
 to check the sign-in: {error}.` The browser sign-in goes ahead as before when
 there is no sign-in, it expired or the service ended it, it cannot be read, or
-it lacks a scope the service now offers (the case every "needs a fresh
-sign-in" notice sends here). `--force` always signs in again. The first scan
-below runs after either kind of success.
-
-## `login`: the first scan of a repository
-
-After a successful sign-in, and after its own success line, the CLI adds the
-repository it was run in to the account, once per repository and issuer, with
-no second command. It does this only when health sync is on, CI is unset, and
-the saved grant holds `health:write` or foundations consent; otherwise it
-prints nothing more. A telemetry opt-out does not stop it: signing in is the
-consent for this one scan and its sync, and the success line says what was
-sent. Later scans honor the opt-out as before. The repository is the git work
-tree containing the working directory (`git rev-parse --show-toplevel`), so a
-subdirectory counts as its repository.
-
-Exact stderr lines:
-
-- `Not in a repository, so nothing was scanned. Run impeccable detect in one to add it to your account.`
-- `Git didn't answer in time, so nothing was scanned. Run impeccable detect here to add this repository to your account.` when `git rev-parse` gets no answer within 2 seconds.
-- `Scanning this repository for your account (Ctrl-C skips it)...`, after a blank line
-- `Added this repository to your account: {n findings} in {files} files.`, then `Sent its name, finding counts and foundations checks, never your code or file names.`, then `See it in Foundations:` and `{home}/-/foundations` alone on the next line for the production and staging accounts (`https://app.impeccable.style/app`, `https://app.staging.impeccable.style/app`), or `Find it under Foundations in your Impeccable account.` for any other.
-- `Scanned this repository ({n findings}), but couldn't add it to your account just now. Run impeccable detect here to try again.`
-- `Couldn't scan this repository. Run impeccable detect here to add it to your account.`
-
-The scan runs in the foreground: the local detector's full scan of the work
-tree root (no model calls), with its output discarded, then the foundations
-sync (which founds a Pro or Team city) and the design health upload, with
-their notices kept off stderr. DESIGN.md contents are not part of it; the
-next full `detect` syncs them and shows their notice. The repository counts as
-added when either upload lands. The mark is `firstScans` in
-`$IMPECCABLE_HOME/health.json`, keyed by a hash of issuer and repository key;
-any full `detect` whose upload lands sets it too, and `health forget` clears
-it. A failed scan or upload is not marked, so the next sign-in tries again,
-and leaves the exit code of `login` at 0. Ctrl-C during the scan ends the
-process (exit 130) with the sign-in already saved.
-
-## `health design on|off`
-
-Exact output strings:
-
-- `Usage: impeccable health design on|off`
-- `DESIGN.md sync: on. Your DESIGN.md uploads to your Impeccable account whenever it changes. To stop: impeccable health design off`
-- `DESIGN.md sync: off.`
-- `DESIGN.md sync: couldn't save the setting: {e}.`
-- `DESIGN.md sync: couldn't save the setting: another impeccable command is using it; try again.`
-- `Design health: couldn't save the setting: another impeccable command is using it; try again.`
-- `Saved your DESIGN.md to your account, and again whenever it changes.` then `To stop: impeccable health design off`
-
-`impeccable health design on` opts into uploading DESIGN.md file contents;
-`impeccable health design off` stops those uploads. The setting is `design`
-in `$IMPECCABLE_HOME/health.json`. The single default,
-`DESIGN_SYNC_DEFAULT_ON`, is `true`. An explicit off wins, including for existing
-sign-ins once their grant holds the scope. Both commands exit 0 after saving,
-or 1 if the setting cannot be saved. Other arguments print
-`Usage: impeccable health design on|off` and exit 1.
-
-After the same full git-root `detect` that triggers design health, this
-sync requires health sync on, a signed-in account with `design:write`, CI
-unset, and no telemetry opt-out in either the invocation or scanned root.
-Sign-in requests `design:write` only when `scopes_supported` advertises it.
-Hooks, partial scans, and non-repos never upload. The first successful upload
-per sign-in prints N1 to stderr. `--json` (including `-json`), `--quiet` and
-`--github` suppress it without marking it shown. A login-keyed marker in the
-account store prevents repeats; a new sign-in hears it again. If saving the
-marker fails, the notice still prints and the upload is kept. Uploads and
-notices never change detect's exit code. One request
-has a two-second elapsed-time budget, no retries; busy upload or lifecycle
-locks skip it. Credential and file/git preparation run in bounded read workers
-that cannot upload. HTTP connect/read timeouts are capped at the remaining
-budget. DNS resolution remains synchronous and unbounded in ureq.
-A failed POST prints `Not saved to Impeccable:` with a reason and a step to try again.
-
-The upload takes a consistent, generation-matched state/credential snapshot
-under the lifecycle lock without waiting or prompting. An expired token can be
-renewed by the hidden `health-design-refresh` verb: a detached renewal-only
-process receives no file content, finishes any rotation under the ordinary
-lifecycle lock and timeout, and persists credentials even after detect stops
-waiting. If renewal cannot finish within the upload budget, that upload skips.
-The hidden verb accepts no arguments and emits no output.
-
-`health design off`, `health off`, and `health forget` share the uploader's
-advisory `$IMPECCABLE_HOME/design.lock`, waiting at most three seconds for it.
-The uploader holds admission continuously from its final settings/generation
-check through the POST and digest save, and checks the design setting again
-before saving. Once disabling returns success, no earlier upload can start a
-POST or save success. A busy disabling command fails rather than claiming off.
-If the bounded lock wait expires, the existing setting-save error uses the
-cause `another impeccable command is using it; try again`.
-
-`POST /cli/v1/design` sends only `{version:1, uploadId, repoKey, changedAt,
-text, sidecar, label?}`. Repo keying matches design health. Optional `label`
-uses the same repo-name recipe as design health, derived from the normalized
-origin remote, with no folder-name fallback. It is omitted when unavailable;
-backslashes are refused. `changedAt` is the observation time, so a previously
-unsynced old file fits the server's clock window. DESIGN.md must be nonblank
-UTF-8, contain no NUL, and fit 64 KiB;
-the JSON body must fit 160 KiB. The optional sidecar copies only
-`colorMeta`, `typographyMeta`, `shadows`, `motion`, and `breakpoints` from
-`.impeccable/design.json`'s `extensions`, following the server's 16 KiB,
-64-entry and short-string bounds. Invalid or absent metadata sends null.
-Components and narrative are never copied. The repo root handle is acquired
-before Git establishes identity and retained while the document is read. The
-pathname must still identify that directory before and after reading, checked
-by device/inode on Unix and volume/file id on Windows; mismatches fail closed.
-Reads use directory handles and refuse symlink files, sidecar directory links,
-symlink roots, and non-regular files without blocking. Windows permits resident
-cloud-backed files, refuses name-surrogate reparse tags, and skips offline/recall-marked files.
-
-Only the hash of successfully uploaded text and selected metadata is saved
-under `$IMPECCABLE_HOME/health/repos/`, keyed by service, sign-in and repo.
-Unchanged content is skipped; failed uploads remain eligible on the next
-scan. A new sign-in can upload the same repo again. Forget advances a local
-`designGeneration` before contacting the service. Both off commands advance it
-as well, so a late or previously prepared upload
-cannot suppress a later upload after sync is turned back on.
-Generated provider output is not involved.
-### Critique history sync
-
-Exact output strings:
-
-- `Usage: impeccable critiques status|on|off|forget`
-- `Critique sync: on.`
-- `Critique sync: on. Each critique report you save uploads to your Impeccable account. To stop: impeccable critiques off`
-- `Critique sync: off.`
-- `Critique sync: couldn't save the setting.`
-- `Critique history deleted; sync is off.`
-- `Critique sync is off, but deleting your history couldn't be confirmed. Run impeccable critiques forget again.`
-- `Saved this critique report to your account, and each one you save after it.` then `To stop: impeccable critiques off` (an audit report: `Saved this audit report ...`)
-
-`impeccable critiques [status|on|off|forget]` manages the local
-`IMPECCABLE_HOME/critiques.json` setting. The default is on
-(`CRITIQUE_SYNC_DEFAULT_ON = true`); an explicit off wins. This also applies
-to existing sign-ins once their grant holds the scope. `on` enables uploading saved report
-contents; `off` stops uploads. `forget` first saves off, then posts `{}` to
-`/cli/v1/critiques/forget`. A 404 or other unconfirmed deletion leaves sync off,
-prints the unconfirmed-deletion message above, and exits 1. Only a successful
-response containing a deletion count exits 0 and claims deletion.
-Status reports the saved preference, independent of sign-in or CI.
-
-After a successful `critique-storage write`, the CLI makes at most one
-best-effort POST to `/cli/v1/critiques`, with a two-second budget. It preserves
-the storage verb's exit code. Every successful upload prints its page link;
-the first per sign-in also explains how to stop uploads. `--json` (including `-json`),
-`--quiet` and `--github` suppress the notice without marking it shown; JSON carries the page URL as `savedTo`. A login-keyed
-marker in the account store prevents repeats; a new sign-in hears it again.
-If saving the marker fails, the notice still prints and the upload is kept. It never
-uploads from hooks, reads, closes or disabled reports. Audit writes upload too. CI,
-telemetry opt-outs, no sign-in, missing `critiques:write` and unreadable
-preferences skip uploads. Credential reads share the two-second budget and
-never prompt for Keychain approval. A hidden `critiques-refresh` subprocess
-renews expired tokens through `Session::access_token_within`, without waiting
-for a busy lifecycle lock. The parent waits only within its remaining budget;
-if renewal is late, it skips this upload. The renewal process can finish and
-persist token rotation after the parent exits and can never upload a report.
-Connection and read timeouts are capped at the remaining request budget.
-ureq's synchronous DNS lookup remains unbounded.
-Native projects follow the same report-save path.
-
-After a successful critique or audit upload, a signed-in person with health
-uploads enabled gets a detached whole-repository `detect . --quiet` refresh
-of Design health and Foundations, when the report's project is inside git.
-The CLI records the attempt before spawning and starts at most one per
-repository top in 24 hours, including failed attempts. The refresh and its
-failures are silent and do not change the save command's output or exit code.
-
-Sign-in requests `critiques:write` only when advertised in
-`scopes_supported`. Payload v1 maps saved `target`, `total_score`,
-`max_score`, `na_heuristics`, and severity counts to `target`, `score`,
-`na`, and `counts`. Optional `title` is the observed page title or first h1:
-collapse Unicode whitespace runs, remove Unicode Cc/Cf characters, trim, and
-cap at 120 Unicode code points. Empty or non-string titles are omitted.
-Optional `heuristics` is an array of `{n,score}` with integer `n` 1–10 and
-integer `score` 0–4, excluding N/A heuristics. Invalid entries and duplicate
-indices are dropped. Non-array heuristics are omitted. Optional `p2_count`
-and `p3_count` must be integers 0–100; invalid counts are dropped. These
-cleaned fields persist in snapshot frontmatter (heuristics as a JSON array)
-and appear in trend reads. Payload v1 sends `title` when known, `heuristics`,
-and `counts.p0` through `counts.p3`; missing heuristic detail or optional
-counts remain null. Both metadata environment variables accept these fields.
-`body` is passed separately to the save callback, never recovered from
-frontmatter. Multiline frontmatter strings are JSON-quoted. Critique body
-inputs must be regular files, never final symlinks or reparse points, with a
-64 KB size check on the opened handle before reading and a bounded read to
-catch growth. Absolute temporary files outside the project remain valid.
-Encoded upload requests over 80 KB print `Not saved to Impeccable: the report is over 80 KB; save a shorter report`.
-
-The account store's `IMPECCABLE_HOME/critiques.lock` serializes final upload
-admission and the entire POST with `on`, `off` and `forget`. An uploader
-does not wait for this lock; preference commands wait at most three seconds.
-After a successful `off` or `forget`, no earlier uploader can start a POST.
-A fresh UUID identifies each saved report; `createdAt` is its save time.
-With a repo key, the upload also names where the critique ran (REN-2377), so a
-critique of a checked-out pull request files under it: `headSha` (HEAD's commit,
-40 or 64 lowercase hex, once the repository has a commit), `branch` (the
-checked-out branch's short name from git, left out when HEAD is detached) and
-`pr` (the critique meta's optional `pr`, a number or `#`-prefixed digits
-from 1). The top, commit and branch come from one `git rev-parse` within the
-existing 150 ms; before the first commit the top is asked for alone.
-
-Optional critique meta `url` names the http(s) page viewed and is never sent in
-the critique payload. A successful upload starts the silent, detached
-`critique-frames` worker, given the critique's id and the sign-in it uploaded
-under; it captures nothing for any other sign-in.
-Within a single 20-second budget it captures desktop 1440×900 and phone 390×844
-viewport WebPs (quality 80, one lower-quality retry if over 300 KB). Failed
-loads, documents answered with a non-2xx status, redirects to another origin
-or path (query/hash changes are allowed), and frames still over 300 KB are
-dropped. Every request below rechecks that sign-in, `critiques:write` and the
-upload opt-outs under the critiques upload lock and sends while holding it,
-for two seconds at most like a report upload, so
-`critiques off` or `forget` stops the next one. Each frame reserves with
-`POST /cli/v1/critiques/captures` (`sha256`, `bytes`, `contentType`),
-optionally uploads with an authenticated WebP POST to the returned
-`uploadUrl` with exact Content-Length, then successful keys attach through
-`POST /cli/v1/critiques/{critiqueId}/captures` with viewport, dimensions and
-optional cleaned title as `label`. No attach is sent without a successful
-frame. Errors are best effort; 429 stops the job, 404 on attach ends it,
-and the deadline stops further requests. Saving, receipt lines and JSON
-output do not wait for or change with frames.
-
-Optional `repoKey` uses design health's remote normalization and local repo ID,
-including from subdirectories. With that key, a valid remote repository name
-is sent as optional `label`, using design health's label recipe; a repo with
-no remote sends its folder's name. Invalid names omit `label`. No label is sent
-without a repo key. A repo with no remote also sends optional `place`: its parent
-folder's name only (never a path), cleaned like `label` and at most 60
-characters, so two clones with one name can be told apart (REN-2313). It is
-left out when the parent is the home folder, whose name is usually the
-person's login. Design health, foundations and design uploads send `place` by
-the same rule.
-
-After a variant accept that succeeds (`live-accept --variant N`, directly or
-through `live-poll`, including a receipt replay; never `--discard`), the CLI
-records the prototyping session with one best-effort POST to
-`/cli/v1/prototypes` under the same preference, opt-outs, sign-in, scope,
-renewal, lock and two-second budget as a critique upload. Through `live-poll`
-it runs after the browser's reply and the printed event. The body is exactly
-`prototypeId`, `target`, `variants`, `createdAt` and optional `repoKey`:
-`prototypeId` is a UUID (version nibble 4) hashed from the app root and the
-session id, so a retry is a `repeat`; `target` is an http(s) page's path
-(no origin, query or fragment), or only the file name of a `file:` page (any
-case, with or without `//`); any other scheme sends nothing.
-`variants` is the session's arrived variant count, else its requested count;
-`createdAt` is the first accept's time from its receipt, so a replay sends the
-same time, and an accept older than 23 hours sends nothing; `repoKey` is the
-critique key. A session with no journal (current or legacy folder), no page
-URL, no count in 1-24, or an invalid target sends nothing. Nothing of
-the variants is sent. It prints nothing on success or signed out, and at most
-one `Prototype not saved to Impeccable: <reason>` line on stderr, so the
-accept's stdout JSON is unchanged.
+it lacks a scope the service now offers. `--force` always signs in again.
 
 ### Taste
 
@@ -3345,7 +3030,7 @@ focus. The optional `--command` carries the active skill verb, which context
 previously did not receive (so a web page's animation task can request motion).
 The detached read sends `focus=web|slides|motion` when known, and
 `repository=owner/name` when cwd's origin resolves to GitHub, using the same
-bounded remote read and SSH-alias normalization as uploads. A 400 `{error:
+bounded remote read and SSH-alias normalization as the repository key. A 400 `{error:
 "focus"}` retries without focus or a focused ETag, for older servers.
 Whole taste uses `taste.json`; slices use `taste-web.json`, `taste-slides.json`
 and `taste-motion.json`. A fallback whole response is saved in the requested
@@ -3354,21 +3039,6 @@ context appends sanitized `repositoryRules` after personal rules only when
 the cache belongs to the current repository. All slices share the existing
 issuer, sign-in, private-write and lifecycle lock rules, including clearing
 all of this issuer's slices on logout, sign-in or read-scope revocation.
-
-`impeccable taste note --chose <text> --rule <text> [--over <text>]
-[--repository owner/name] [--event <id>] [--json]` posts exactly `event`,
-`chose`, `rule`, and supplied optional `over` and `repository` fields to
-`POST /cli/v1/taste/calls`. Repository defaults to cwd's GitHub origin.
-Without `--event`, the event is the hex SHA-256 of a JSON tuple of chose,
-rule, over (null if absent), and repository (null if absent), making reruns
-idempotent. Client limits are 120 characters for event, 200 for chose/over,
-240 for rule and 201 for repository; required values must be nonempty and
-repository must be owner/name. Validation errors exit 1 before sending.
-This uses CLI sign-in with `taste:write` and the server's usual plan/TASTE
-gates. Missing sign-in/scope or a 403 directs the person to `impeccable login`.
-Successful outcomes print one line: `recorded`, `already recorded`,
-`paused (taste capture is paused for your account)`, or `full`. `--json`
-prints the server outcome object. `IMPECCABLE_NO_TASTE` disables notes too.
 
 The hidden taste-refresh verb accepts optional `--focus web|slides|motion`, prints nothing and exits
 0. It loads credentials through the non-interactive worker session path,
@@ -3405,17 +3075,15 @@ cache is absent or fetchedAt is more than 60 seconds old, so every session
 start revalidates and a pause, reset or deleted rule takes effect from the
 next session start. This gate reads saved state, the bounded local git origin and the small cache,
 with no keychain or network access. CI suppresses scheduling (an explicit
-taste-refresh still runs). A telemetry opt-out does not stop the read: it
-fetches only the person's own preferences.
+taste-refresh still runs). The read fetches only the person's own
+preferences.
 
 Context reads just the cache, bounded to 64 KiB. An unreadable, malformed,
 oversized, unsupported-version, wrong-issuer, non-ready or empty cache prints nothing, and
 neither does one whose last successful revalidation is more than 24 hours
 old. Rules are validated and sanitized again on read.
-Older sign-ins missing taste:read receive the shared fresh-sign-in notice
-from foreground detect health reporting when metadata advertises the scope.
-Like foundations, this check has a two-second bound, honors quiet, and shares
-the at-most-once marker per issuer and login. Context makes no metadata call.
+An older sign-in missing taste:read gets it from its next `login`, which signs
+in again when the service offers the scope. Context makes no metadata call.
 
 Taste applies on native platforms too. After directives and before documents,
 a usable cache adds exactly this block, with one Prefer or Avoid line per rule:
@@ -3442,7 +3110,7 @@ and every 30 s). macOS and Linux; on Windows the list is empty for now.
   `session` (the harness's session name from its `--name`/`-n` argument: the words
   up to the next option, since `ps` splits a quoted name), `from`
   (the session's own name, once a Needs-you call gives one), `cwd`, `repo`
-  (`{key, label}`: the health upload's repository key) and `since` (Unix seconds).
+  (`{key, label}`: the repository key from `impeccable_account::repo`) and `since` (Unix seconds).
 - **Dead records:** a record whose `pid` is gone, or now has another start time, is a
   crashed session. The reader removes it, so a killed session is gone at the next read.
   When `ps` itself fails, nothing is removed and the list is empty.
@@ -3590,29 +3258,3 @@ its usage and exits 0; otherwise it serves until stdin closes and exits 0.
 ## Pro before it's on sale (17 Nov 2026)
 
 Until Pro is on sale, the CLI names Pro only to an account that has it. An account without Pro gets no Pro or pricing line: none from `login`, `whoami` or install's sign-in offer, no `Pro rules are off: this account doesn't include them` line on a scan, no `needs-pro` place and no `upgrade` next step among the setup lines. A world that needs Pro still says so when someone asks for it.
-
-### Upload page receipts
-
-Every successful upload prints `Saved to Impeccable: <url>`. The link is the
-http(s) `url` the service's answer names when it names one (REN-2343), else a
-page built here: foundations use `/-/foundations?repo=<encoded uploaded label>`
-(without a label, `/-/foundations`), health counts use `/-/design-health`,
-DESIGN.md uses `/-/design`, and critiques, audits and prototypes use
-`/-/critiques`, relative to the account's known app home. Custom services without
-a known app home cannot supply a derived page link.
-
-`--json` / `-json` adds `savedTo` to the output object instead of printing a
-receipt. A detect findings array becomes an object with `findings` and
-`savedTo` when a page was saved; without a saved page its shape is unchanged.
-Successful local report writes always return a JSON object with `path`, even
-when signed out, opted out or unable to upload; `savedTo` is optional. With reports
-turned off nothing is written, and the object is `{"saved": false, "reportsOff": true,
-"message"}` with no `path`. When several pages were saved, `savedPages` lists them all and
-`savedTo` prefers Foundations. `live-poll --json` streams unbuffered, so it
-records an accepted variant before writing that accept event (waiting two
-seconds at most, even if DNS stalls) and puts the page on it as `savedTo`;
-plain `live-poll` keeps the accept last and prints the receipt on stderr.
-`--quiet` and `--github` suppress receipts.
-Failures say what could not be saved and how to try again; nothing is queued
-for retry. A telemetry opt-out prints its effective setting and how to turn
-saving back on, once per project per day. Signed-out hints stay unchanged.

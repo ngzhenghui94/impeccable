@@ -617,11 +617,10 @@ pub fn run_detect(args: &[String], io: &mut Io, engines: &Engines) -> i32 {
     run_detect_with_pack(args, io, engines, None)
 }
 
-/// A completed scan of one whole local directory, as design health uploads
-/// it (`impeccable_account::health`). Only a scan that could be the whole
-/// project produces one: the working directory or a single directory target,
-/// with no `--scope`, no `--cdp`, no stdin, no URL and no file left unscanned.
-/// Whether `root` is the top of a git work tree is the caller's check.
+/// A completed scan of one whole local directory, as `impeccable foundations`
+/// reads it. Only a scan that could be the whole project produces one: the
+/// working directory or a single directory target, with no `--scope`, no
+/// `--cdp`, no stdin, no URL and no file left unscanned.
 #[derive(Debug, Clone)]
 pub struct FullScan {
     /// The scanned directory, absolute.

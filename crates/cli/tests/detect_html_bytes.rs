@@ -13,8 +13,6 @@ fn directory_text_scan_preserves_the_utf8_error() {
         .args(["detect", "--no-config", "--json", "."])
         .current_dir(&root)
         .env("IMPECCABLE_HOME", root.join("home"))
-        .env("IMPECCABLE_NO_TELEMETRY", "1")
-        .env("IMPECCABLE_TELEMETRY_CHANNEL", "test")
         .output()
         .unwrap();
     std::fs::remove_dir_all(root).unwrap();
@@ -34,8 +32,6 @@ fn directory_and_explicit_html_scans_accept_the_same_bytes() {
             .args(["detect", "--no-config", "--json", target])
             .current_dir(&project)
             .env("IMPECCABLE_HOME", root.join("home"))
-            .env("IMPECCABLE_NO_TELEMETRY", "1")
-            .env("IMPECCABLE_TELEMETRY_CHANNEL", "test")
             .output()
             .unwrap()
     };

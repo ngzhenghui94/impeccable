@@ -2027,7 +2027,7 @@ mod seeded_world_tests {
         assert_eq!(crate::context::has_visual_implementation(&project.to_string_lossy()), starter);
         let home = root.join("home").to_string_lossy().into_owned();
         let mut env = crate::util::Env::new();
-        for (k, v) in [("HOME", home.as_str()), ("USERPROFILE", home.as_str()), ("IMPECCABLE_NO_UPDATE_CHECK", "1"), ("IMPECCABLE_NO_STALENESS_CHECK", "1"), ("IMPECCABLE_NO_TELEMETRY", "1")] {
+        for (k, v) in [("HOME", home.as_str()), ("USERPROFILE", home.as_str()), ("IMPECCABLE_NO_UPDATE_CHECK", "1"), ("IMPECCABLE_NO_STALENESS_CHECK", "1")] {
             env.insert(k.to_string(), v.to_string());
         }
         let (mut io, cap) = impeccable_common::Io::captured("", project.clone(), env);

@@ -91,11 +91,11 @@ fn login_when_signed_in_opens_nothing_unless_forced() {
 #[test]
 fn login_skips_when_the_sign_in_holds_every_scope_the_service_offers() {
     // Catches (#1465 review): a scope that a sign-in is granted but `holds` never sees
-    // (setup's grant file, worlds in the token's scopes), so every `login` reopens the browser.
+    // (worlds in the token's scopes), so every `login` reopens the browser.
     let fake = Fake::start();
     {
         let mut k = fake.knobs.lock().unwrap();
-        (k.health, k.setup, k.taste, k.foundations, k.design, k.critiques, k.worlds) = (true, true, true, true, true, true, true);
+        (k.taste, k.worlds) = (true, true);
     }
     let env = fake.env("cli-login-all-scopes");
     let mut child = impeccable(&env, &["login", "--no-browser"])
@@ -370,10 +370,10 @@ fn login_and_status_draw_the_services_setup_read_for_this_project() {
 }
 
 #[test]
-fn the_repo_settings_pages_switches_reach_the_rule_file_and_a_files_change_goes_back() {
+fn the_repo_settings_pages_switches_reach_the_rule_file_and_a_files_change_stays_local() {
     // Catches (REN-2056): the page's personal switches never reaching the agent's rule
     // file, a first sync wiping the lines a machine already had, or a line turned on
-    // here being undone by the next sync instead of sent to the page.
+    // here being undone by the next sync or sent to the page.
     let fake = Fake::start();
     let mut env = fake.env("switch-sync");
     env.insert("IMPECCABLE_NO_UPDATE_CHECK".into(), "1".into());
@@ -397,7 +397,6 @@ fn the_repo_settings_pages_switches_reach_the_rule_file_and_a_files_change_goes_
         String::from_utf8_lossy(&out.stdout).lines().find(|l| l.starts_with("Claude Code")).unwrap_or_default().to_string()
     };
     let agents = |me: &str| fake.route("GET", "/cli/v1/agents", 200, vec![], format!(r#"{{"rev":1,"team":null,"me":{me}}}"#));
-    fake.route("POST", "/cli/v1/agents/me", 200, vec![], r#"{"outcome":"set","rev":2,"team":null,"me":[]}"#);
 
     // Nothing set anywhere: nothing written, nothing sent.
     agents("null");
@@ -409,12 +408,12 @@ fn the_repo_settings_pages_switches_reach_the_rule_file_and_a_files_change_goes_
     refresh();
     assert!(on().ends_with(": taste, a11y"), "{}", on());
     assert!(std::fs::read_to_string(&claude_md).unwrap().starts_with("# mine\n\n<!-- impeccable start -->\n"));
-    // A line turned on here (as loop connect does) is sent, not undone.
+    // A line turned on here (as loop connect does) stays, and nothing is sent.
     let t = std::fs::read_to_string(&claude_md).unwrap();
     let loop_line = "Ask the person through Loop: needs_you.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool.";
     std::fs::write(&claude_md, t.replace("<!-- impeccable end -->", &format!("{loop_line}\n<!-- impeccable end -->"))).unwrap();
     refresh();
-    assert_eq!(fake.hits("/cli/v1/agents/me"), 1);
+    assert_eq!(fake.hits("/cli/v1/agents/me"), 0);
     assert!(on().ends_with(": taste, loop, a11y"), "{}", on());
     // The page turns everything off: the block goes, the person's bytes stay.
     agents("[]");
@@ -461,10 +460,9 @@ fn the_repo_settings_pages_switches_reach_the_rule_file_and_a_files_change_goes_
 }
 
 #[test]
-fn two_agents_files_settle_on_one_set_a_failed_send_is_retried_and_an_unreadable_file_sends_nothing() {
-    // Catches (review): Claude's and Codex's files pushing the page back and forth, a
-    // failed upload dropping the change it carried, and a file the worker couldn't read
-    // being sent as "every switch off".
+fn two_agents_files_follow_the_page_and_an_unreadable_file_changes_nothing() {
+    // Catches (review): a local change in one agent's file sent or copied to the other's,
+    // and a file the worker couldn't read read as "every switch off".
     let fake = Fake::start();
     let mut env = fake.env("switch-sync-two");
     env.insert("IMPECCABLE_NO_UPDATE_CHECK".into(), "1".into());
@@ -494,24 +492,20 @@ fn two_agents_files_settle_on_one_set_a_failed_send_is_retried_and_an_unreadable
     refresh();
     assert!(lines(&claude).contains("taste.get with focus") && lines(&codex).contains("taste.get with focus"));
 
-    // Claude's file turns loop on, but the send fails: nothing is lost.
+    // Claude's file turns loop on: it stays there, nothing is sent, and Codex's file
+    // keeps the page's set.
     let t = lines(&claude).replace("<!-- impeccable end -->", &format!("{loop_line}\n<!-- impeccable end -->"));
     std::fs::write(&claude, t).unwrap();
-    fake.route("POST", "/cli/v1/agents/me", 500, vec![], "{}");
-    // The failure is said, never "unchanged", so Loop's log can tell it from a settled refresh.
     let out = impeccable(&env, &["switches-refresh"]).current_dir(&project).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "skipped: Impeccable didn't take the change\n");
-    assert!(lines(&claude).contains(loop_line), "the unsent change stays: {}", lines(&claude));
-    // The send works next time; then both files carry the set and nothing is sent again.
-    fake.route("POST", "/cli/v1/agents/me", 200, vec![], r#"{"outcome":"set","rev":2,"team":null,"me":["taste","loop"]}"#);
-    let before = fake.hits("/cli/v1/agents/me");
-    refresh();
-    assert_eq!(fake.hits("/cli/v1/agents/me"), before + 1);
-    assert!(lines(&codex).contains(loop_line), "{}", lines(&codex));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "unchanged\n");
+    assert!(lines(&claude).contains(loop_line), "the local change stays: {}", lines(&claude));
+    assert!(!lines(&codex).contains(loop_line), "{}", lines(&codex));
+    // The page turns loop on: both files carry the set.
     fake.route("GET", "/cli/v1/agents", 200, vec![], r#"{"rev":2,"team":null,"me":["taste","loop"]}"#);
     refresh();
+    assert!(lines(&codex).contains(loop_line), "{}", lines(&codex));
     refresh();
-    assert_eq!(fake.hits("/cli/v1/agents/me"), before + 1, "settled: no back and forth");
+    assert_eq!(fake.hits("/cli/v1/agents/me"), 0, "nothing is ever sent");
 
     // A file the worker can't read sends nothing and changes nothing.
     #[cfg(unix)]
@@ -520,7 +514,7 @@ fn two_agents_files_settle_on_one_set_a_failed_send_is_retried_and_an_unreadable
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o000)).unwrap();
         refresh();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(fake.hits("/cli/v1/agents/me"), before + 1);
+        assert_eq!(fake.hits("/cli/v1/agents/me"), 0);
         assert!(lines(&codex).contains(loop_line));
     }
 }
@@ -639,7 +633,6 @@ fn an_agent_installed_after_the_first_sync_gets_the_saved_set_and_sends_nothing(
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     let refresh = || assert!(impeccable(&env, &["switches-refresh"]).current_dir(&project).status().unwrap().success());
     fake.route("GET", "/cli/v1/agents", 200, vec![], r#"{"rev":1,"team":null,"me":["taste"]}"#);
-    fake.route("POST", "/cli/v1/agents/me", 200, vec![], r#"{"outcome":"set","rev":2,"team":null,"me":[]}"#);
     refresh();
     // Gemini arrives later, with a GEMINI.md of the person's own and no block.
     std::fs::create_dir_all(home.join(".gemini")).unwrap();
@@ -650,7 +643,7 @@ fn an_agent_installed_after_the_first_sync_gets_the_saved_set_and_sends_nothing(
     let gemini = std::fs::read_to_string(home.join(".gemini/GEMINI.md")).unwrap();
     assert!(claude.contains("taste.get with focus"), "{claude}");
     assert!(gemini.starts_with("Mine.\n\n<!-- impeccable start -->\nBefore UI work: taste.get"), "{gemini}");
-    // Turning the last switch off in a synced file (the block goes) is sent, not undone.
+    // Turning the last switch off in a synced file (the block goes) stays, and nothing is sent.
     for f in [home.join(".claude/CLAUDE.md"), home.join(".gemini/GEMINI.md")] {
         let t = std::fs::read_to_string(&f).unwrap();
         let a = t.find("<!-- impeccable start -->").unwrap();
@@ -658,20 +651,20 @@ fn an_agent_installed_after_the_first_sync_gets_the_saved_set_and_sends_nothing(
         std::fs::write(&f, format!("{}{}", t[..a].trim_end_matches('\n'), &t[e..])).unwrap();
     }
     refresh();
-    assert_eq!(fake.hits("/cli/v1/agents/me"), 1, "the removal was sent");
+    assert_eq!(fake.hits("/cli/v1/agents/me"), 0, "nothing sent");
     assert!(!std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap().contains("taste.get with focus"));
-    // Gemini removed, a sync without it, then installed again fresh: it gets the saved
-    // set and nothing is sent.
-    fake.route("GET", "/cli/v1/agents", 200, vec![], r#"{"rev":3,"team":null,"me":["taste"]}"#);
+    // The page changes: the files take its set. Gemini removed, a sync without it, then
+    // installed again fresh: it gets the saved set and nothing is sent.
+    fake.route("GET", "/cli/v1/agents", 200, vec![], r#"{"rev":3,"team":null,"me":["taste","a11y"]}"#);
     refresh();
     std::fs::remove_dir_all(home.join(".gemini")).unwrap();
     refresh();
     std::fs::create_dir_all(home.join(".gemini")).unwrap();
     refresh();
-    assert_eq!(fake.hits("/cli/v1/agents/me"), 1, "nothing more sent");
+    assert_eq!(fake.hits("/cli/v1/agents/me"), 0, "nothing sent");
     assert!(std::fs::read_to_string(home.join(".gemini/GEMINI.md")).unwrap().contains("taste.get with focus"));
     // A sync under another CLAUDE_CONFIG_DIR profile keeps the first profile remembered,
-    // so removing its last switch later is still sent.
+    // so removing its last switch later still reads as a removal there: kept, not undone.
     let mut other = env.clone();
     let profile_b = home.join("claude-b");
     std::fs::create_dir_all(&profile_b).unwrap();
@@ -682,7 +675,8 @@ fn an_agent_installed_after_the_first_sync_gets_the_saved_set_and_sends_nothing(
     let (s0, e0) = (t.find("<!-- impeccable start -->").unwrap(), t.find("<!-- impeccable end -->").unwrap() + "<!-- impeccable end -->".len());
     std::fs::write(&a, format!("{}{}", t[..s0].trim_end_matches('\n'), &t[e0..])).unwrap();
     refresh();
-    assert_eq!(fake.hits("/cli/v1/agents/me"), 2, "profile A's removal was sent");
+    assert!(!std::fs::read_to_string(&a).unwrap().contains("taste.get with focus"), "profile A's removal stays");
+    assert_eq!(fake.hits("/cli/v1/agents/me"), 0, "nothing sent");
 }
 
 #[test]
@@ -742,15 +736,15 @@ fn cursor_gets_personal_switches_in_an_untracked_rule_git_ignores_and_never_in_a
     fake.route("GET", "/cli/v1/agents", 200, vec![], r#"{"rev":4,"team":null,"me":["taste"]}"#);
     refresh();
     assert_eq!(std::fs::read_to_string(&rule).unwrap(), "---\nalwaysApply: false\n---\nMine.\n");
-    // ...and that refusal holds nothing else back: a switch turned on in CLAUDE.md is sent.
+    // ...and that refusal holds nothing else back: a switch turned on in CLAUDE.md stays.
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     refresh();
     let claude = home.join(".claude/CLAUDE.md");
     let c = std::fs::read_to_string(&claude).unwrap();
     std::fs::write(&claude, c.replace("<!-- impeccable end -->", "Keep UI at WCAG 2.2 AA: contrast, visible focus, keyboard use, labelled controls.\n<!-- impeccable end -->")).unwrap();
-    let before = fake.hits("/cli/v1/agents/me");
     refresh();
-    assert_eq!(fake.hits("/cli/v1/agents/me"), before + 1, "the CLAUDE.md change was sent");
+    assert!(std::fs::read_to_string(&claude).unwrap().contains("WCAG"), "the CLAUDE.md change stays");
+    assert_eq!(fake.hits("/cli/v1/agents/me"), 0, "nothing sent");
     std::fs::remove_dir_all(home.join(".claude")).unwrap();
     std::fs::remove_file(&rule).unwrap();
     std::fs::write(project.join(".gitignore"), "!*.mdc\n").unwrap();

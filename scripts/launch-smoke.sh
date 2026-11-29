@@ -2,10 +2,9 @@
 # Launch-day CLI smoke test: the published CLI, from a clean environment, step by step.
 #
 # Everything runs in a fresh scratch HOME: the CLI's sign-in, Loop's install, the agent
-# configuration loop connect writes. Scans and uploads use a throwaway git repository
-# with no remote, never a real one. What the run uploads stays on the account: the forget
-# commands delete an account's WHOLE history, so they run only with SMOKE_FORGET=1, for a
-# dedicated test account. The run signs out on any exit once signed in.
+# configuration loop connect writes. Scans use a throwaway git repository with no remote,
+# never a real one, and nothing from them is sent to the account. The run signs out on any
+# exit once signed in.
 #
 # Usage:  scripts/launch-smoke.sh
 # Env:
@@ -14,7 +13,6 @@
 #   SMOKE_BIN        optional: run this engine binary instead of npx (a candidate build)
 #   SMOKE_EXPECT_PRO 1 (default) when the signed-in account has Pro and Pro rules must load
 #   SMOKE_LOOP       1 (default on macOS): also loop install, connect and disconnect
-#   SMOKE_FORGET     1 only for a dedicated test account: delete its health, critique and setup history
 #   PRISTINE_DIR     staging only: pristine checkout whose `bun run staging-admin cli-login` works
 #                    (signs in as Platform's seeded staging person; production needs a person)
 #
@@ -59,7 +57,7 @@ mkdir -p "$H/home" "$H/bin" "$H/repo"
 # A clean person: a fresh home, no agent configuration, no opt-outs, no CI.
 export HOME="$H/home" IMPECCABLE_ACCOUNT_URL="$ISSUER" IMPECCABLE_NO_UPDATE_CHECK=1
 export IMPECCABLE_QUESTION_DISABLED=1
-unset CI IMPECCABLE_HOME IMPECCABLE_AGENTS_HOME IMPECCABLE_BIN IMPECCABLE_PRO DO_NOT_TRACK IMPECCABLE_NO_TELEMETRY
+unset CI IMPECCABLE_HOME IMPECCABLE_AGENTS_HOME IMPECCABLE_BIN IMPECCABLE_PRO
 # The CLI's own sign-in wait matches the 10 minutes the prompt promises.
 export IMPECCABLE_LOGIN_TIMEOUT=600
 unset CLAUDE_CONFIG_DIR CODEX_HOME IMPECCABLE_CLAUDE_BIN IMPECCABLE_CODEX_BIN
@@ -85,17 +83,7 @@ info "engine $(imp --version 2>/dev/null | head -1)"
 # 0. The service is up and offers what the CLI asks for.
 meta=$(curl -sf "$ISSUER/.well-known/oauth-authorization-server") || { fail "preflight: OAuth metadata"; finish; }
 scopes=" $(printf '%s' "$meta" | jq -r '.scopes_supported|join(" ")') "
-for s in rules:read health:write setup:write foundations:write design:write critiques:write; do
-  case "$scopes" in *" $s "*) pass "preflight: service offers $s" ;; *) info "service does not offer $s (its step is skipped)" ;; esac
-done
-offers() { case "$scopes" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-
-# Every upload kind starts off until a person turns it on at their terminal (REN-2530). This run
-# is that person's yes, saved as `impeccable uploads on all` saves it, so its scans and uploads go.
-imp_home="${IMPECCABLE_HOME:-$HOME/.impeccable}"
-acct_dir="$imp_home/account/$(printf '%s' "$ISSUER" | { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi; } | cut -c1-16)"
-mkdir -p "$acct_dir" && chmod 700 "$imp_home" "$imp_home/account" "$acct_dir"
-(umask 077; printf '{"on":["scan","health","design","critiques","screenshots","prototypes","setup"]}' > "$acct_dir/uploads.json")
+case "$scopes" in *" rules:read "*) pass "preflight: service offers rules:read" ;; *) fail "preflight: service offers rules:read" ;; esac
 
 # 1. Sign in. Production: a person opens the printed link and approves. Staging: the seeded person.
 imp login --no-browser > "$H/login.out" 2> "$H/login.err" &
@@ -135,7 +123,7 @@ printf '%s\n' '<!doctype html><html><body style="font-family:Inter">' \
 printf '%s\n' '# Design' '' 'Smoke-test design system: one accent, one typeface.' > "$H/repo/DESIGN.md"
 git -C "$H/repo" add -A && git -C "$H/repo" -c user.name=smoke -c user.email=smoke@invalid commit -qm smoke
 
-# 4. A full detect: findings, Pro rules when expected, design health and DESIGN.md's first upload.
+# 4. A full detect: findings and Pro rules when expected. Nothing is sent to the account.
 (cd "$H/repo" && imp detect . > "$H/detect.out" 2> "$H/detect.err"); rc=$?
 check "detect: runs (exit 0 or 2)" '[ $rc = 0 ] || [ $rc = 2 ]'
 cat "$H/detect.out" "$H/detect.err" > "$H/detect.all"
@@ -144,30 +132,9 @@ if [ "$EXPECT_PRO" = 1 ]; then
   check "detect: Pro rules load (placeholder copy)" 'grep -q "placeholder-copy" "$H/detect.all"'
   check "detect: no 'Pro rules are off' line" '! grep -qE "Pro rules are off|Pro rules aren" "$H/detect.err"'
 fi
-if offers design:write; then
-  check "DESIGN.md: first-upload notice" 'grep -q "Saved your DESIGN.md to your account" "$H/detect.err"'
-  (cd "$H/repo" && imp detect . > /dev/null 2> "$H/detect2.err")
-  check "DESIGN.md: notice not repeated" '! grep -q "Saved your DESIGN.md" "$H/detect2.err"'
-fi
+check "detect: nothing sent to the account" '! grep -q "Saved to Impeccable" "$H/detect.all"'
 
-# 5. Critique history: one saved report, its first-upload notice.
-#    The metadata is what the skill's critique command sends: without na_heuristics
-#    (and a max_score that matches it) the CLI saves the report but never uploads it.
-if offers critiques:write; then
-  printf '# Critique\n\nSmoke test report.\n' > "$H/report.md"
-  (cd "$H/repo" && IMPECCABLE_CRITIQUE_META='{"target":"Smoke","total_score":24,"max_score":32,"na_heuristics":"3,7","p0_count":0,"p1_count":1}' \
-    imp critique-storage write smoke "$H/report.md" > "$H/crit.out" 2> "$H/crit.err"); rc=$?
-  check "critique: saved" '[ $rc = 0 ]'
-  check "critique: first-upload notice" 'grep -q "Saved this critique report to your account" "$H/crit.out" "$H/crit.err"'
-fi
-
-# 6. Setup status reports on by default.
-if offers setup:write; then
-  imp setup status > "$H/setup.out" 2>&1
-  check "setup status: on" 'grep -q "^Setup status: on" "$H/setup.out"'
-fi
-
-# 7. Loop: install, connect one agent (Claude Code, if installed), disconnect. macOS only.
+# 5. Loop: install, connect one agent (Claude Code, if installed), disconnect. macOS only.
 if [ "$LOOP" = 1 ]; then
   imp loop install --no-open > "$H/loop.out" 2>&1; rc=$?
   check "loop install: exits 0" '[ $rc = 0 ]'
@@ -192,15 +159,7 @@ if [ "$LOOP" = 1 ]; then
   fi
 fi
 
-# 8. Delete what this run uploaded, then sign out.
-# The forget commands delete the account's whole history, so only for a dedicated test account.
-if [ "${SMOKE_FORGET:-0}" = 1 ]; then
-  if offers critiques:write; then imp critiques forget > /dev/null 2>&1; rc=$?; check "cleanup: critique history deleted" '[ $rc = 0 ]'; fi
-  if offers setup:write; then imp setup forget > /dev/null 2>&1; rc=$?; check "cleanup: setup reports deleted" '[ $rc = 0 ]'; fi
-  if offers health:write; then (cd "$H/repo" && imp health forget > /dev/null 2>&1); rc=$?; check "cleanup: design health deleted" '[ $rc = 0 ]'; fi
-else
-  info "uploads from this run stay on the account (throwaway repo; SMOKE_FORGET=1 deletes the account's whole history)"
-fi
+# 6. Sign out.
 imp logout > "$H/logout.out" 2>&1; rc=$?
 check "logout: exits 0" '[ $rc = 0 ]'
 [ $rc = 0 ] && signed_in=0
