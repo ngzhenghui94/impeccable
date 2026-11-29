@@ -11,24 +11,17 @@ extern crate self as impeccable_account;
 mod test_fake;
 
 pub mod config;
-pub mod critiques;
-mod design_read;
-pub mod health;
 pub mod http;
 pub mod oauth;
 pub mod plans;
-pub mod prototypes;
-pub mod receipt;
 pub mod pro;
+pub mod repo;
 pub mod session;
-pub mod setup;
 pub mod setup_status;
 mod stale_grant;
 pub mod store;
 pub mod switches;
 pub mod taste;
-mod upload_notice;
-pub mod uploads;
 pub mod world;
 
 use config::Account;
@@ -101,7 +94,6 @@ pub fn login(
         // A new sign-in may be another person: their taste is never the last one's.
         store.clear_taste(&lock);
         let state = State {
-            foundations: tokens.foundations,
             taste: tokens.taste,
             scopes: tokens.scopes.unwrap_or_default(),
             schema: 1,
@@ -121,7 +113,6 @@ pub fn login(
             access_expires_at: session::now() + tokens.expires_in,
         };
         store.save(&lock, &state, &secret)?;
-        setup::grant(&account, generation, tokens.setup);
         // Nothing Pro from an earlier sign-in carries over to this one. Only
         // once the new sign-in is saved: a failed save leaves the previous
         // sign-in current, with its Pro state intact. Still under the lock.
@@ -154,8 +145,6 @@ pub fn logout(env: &HashMap<String, String>) -> Result<Option<Account>, String> 
         // Always a tombstone, even with nothing stored: a sign-in still
         // waiting in the browser sees the generation move and stops.
         store.sign_out(&lock, state.as_ref(), store::Backend::File)?;
-        // The next sign-in, perhaps someone else's, chooses what's sent again (REN-2530).
-        uploads::clear(&account);
         pro::reset_holding(&lock, &account);
         let revoke = state
             .and_then(|s| s.revocation_endpoint)
@@ -214,7 +203,7 @@ pub fn run_login(args: &[String], io: &mut Io) -> i32 {
     }
 }
 
-/// `--no-browser` keeps the rest of the run (setup, the first scan, Loop, the summary) plain too:
+/// `--no-browser` keeps the rest of the run (setup, Loop, the summary) plain too:
 /// impeccable_common::steps reads IMPECCABLE_NO_BROWSER.
 fn plain_for_the_run(args: &[String], io: &mut Io) {
     if has_flag(args, "--no-browser") {
@@ -223,7 +212,7 @@ fn plain_for_the_run(args: &[String], io: &mut Io) {
 }
 
 /// Whether Impeccable suggests signing in to someone who isn't signed in: install's
-/// offer (or its one-line hint) and the signed-out line after a saved critique or audit.
+/// offer (or its one-line hint).
 /// Off, both say nothing; `login` and everything a stored sign-in does are unchanged.
 pub const OFFER_SIGN_IN: bool = false;
 
@@ -547,7 +536,7 @@ fn open_browser(url: &str) -> bool {
 mod plain_run_tests {
     use super::*;
 
-    // Catches `login --no-browser` going on to draw setup, the first scan, Loop and the summary as steps, where the
+    // Catches `login --no-browser` going on to draw setup, Loop and the summary as steps, where the
     // CLI contract pins the plain lines (#1536 review).
     #[test]
     fn no_browser_keeps_the_whole_run_plain() {

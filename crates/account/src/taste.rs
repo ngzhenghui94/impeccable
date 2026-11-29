@@ -1,4 +1,4 @@
-//! Account taste refresh and explicit design-call capture. Context never loads credentials.
+//! Account taste: the person's own standing design preferences, read and cached. Context never loads credentials.
 use crate::config::Account;
 use crate::http::ApiError;
 use crate::session::{now, Session, SessionError};
@@ -26,7 +26,7 @@ pub fn wanted_for(io: &Io, focus: Option<&str>) -> bool {
         return false;
     }
     taste::read(&account.home.join(taste::cache_name(focus))).is_none_or(|v| {
-        v["repository"].as_str() != crate::health::github_repository(&io.cwd.to_string_lossy()).as_deref()
+        v["repository"].as_str() != crate::repo::github_repository(&io.cwd.to_string_lossy()).as_deref()
             || v["issuer"] != account.issuer
             || v["fetchedAt"].as_u64().is_none_or(|t| t > now() || now().saturating_sub(t) > 60)
     })
@@ -104,7 +104,7 @@ const LOGIN: &str = "Run impeccable login to sign in with taste access.";
 
 /// Foreground reads and the detached worker share validators, fallback and locks.
 fn refresh(focus: Option<&str>, io: &Io) -> Result<Value, String> {
-    let repository = crate::health::github_repository(&io.cwd.to_string_lossy());
+    let repository = crate::repo::github_repository(&io.cwd.to_string_lossy());
     let account = Account::from_env(&io.env)?;
     let store = Store::new(&account);
     let state = store.state().filter(|s| s.signed_in && s.taste).ok_or(LOGIN)?;
@@ -183,25 +183,6 @@ mod tests {
     }
 
     #[test]
-    fn note_payload_has_stable_events_and_validates_lengths() {
-        let (io, _) = Io::captured("", std::env::temp_dir(), Default::default());
-        let mut args: Vec<String> = ["note", "--chose", "Square", "--rule", "Keep corners square", "--repository", "owner/repo"].map(String::from).into();
-        let first = note_body(&args, &io).unwrap();
-        assert_eq!(note_body(&args, &io).unwrap(), first);
-        assert_eq!(first.as_object().unwrap().len(), 4);
-        assert_eq!(first["event"].as_str().unwrap().len(), 64);
-        args.extend(["--over", "Round"].map(String::from));
-        assert_ne!(note_body(&args, &io).unwrap()["event"], first["event"]);
-        args.extend(["--event", "explicit"].map(String::from));
-        assert_eq!(note_body(&args, &io).unwrap()["event"], "explicit");
-        for (flag, max) in [("--event", 120), ("--chose", 200), ("--rule", 240), ("--over", 200), ("--repository", 201)] {
-            let mut long = args.clone();
-            long.extend([flag.into(), "é".repeat(max + 1)]);
-            assert!(note_body(&long, &io).unwrap_err().contains(&max.to_string()));
-        }
-    }
-
-    #[test]
     fn a_lost_grant_clears_only_the_same_sign_ins_copy() {
         let state = |signed_in: bool, login: u64, taste: bool| -> State {
             serde_json::from_value(json!({
@@ -235,7 +216,7 @@ mod tests {
     }
 }
 
-const USAGE: &str = "Usage: impeccable taste [--focus web|slides|motion] [--since <rev>] [--json]\n       impeccable taste note --chose <text> --rule <text> [--over <text>] [--repository owner/name] [--event <id>] [--json]\n";
+const USAGE: &str = "Usage: impeccable taste [--focus web|slides|motion] [--since <rev>] [--json]\n";
 
 pub(crate) fn valid_repository(value: &str) -> bool {
     let parts: Vec<_> = value.split('/').collect();
@@ -248,26 +229,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         io.out(USAGE);
         return 0;
     }
-    if args.first().is_none_or(|arg| arg != "note") { return run_read(args, io); }
-    let result = note(args, io);
-    match result {
-        Ok(value) => {
-            if args.iter().any(|a| a == "--json") {
-                io.out(&format!("{value}\n"));
-            } else {
-                let line = match value["outcome"].as_str().unwrap_or_default() {
-                    "recorded" => "recorded",
-                    "duplicate" => "already recorded",
-                    "paused" => "paused (taste capture is paused for your account)",
-                    "full" => "full",
-                    _ => unreachable!(),
-                };
-                io.out(&format!("{line}\n"));
-            }
-            0
-        }
-        Err(message) => { io.err(&format!("{message}\n")); 1 }
-    }
+    run_read(args, io)
 }
 
 fn run_read(args: &[String], io: &mut Io) -> i32 {
@@ -331,64 +293,4 @@ fn read_command(args: &[String], io: &Io) -> Result<Value, String> {
     Ok(json!({"state":value["state"], "rules":value["rules"],
         "repositoryRules":value["repositoryRules"], "say":value["say"], "rev":rev,
         "paused":value["paused"] == true}))
-}
-
-fn note_body(args: &[String], io: &Io) -> Result<Value, String> {
-    use sha2::{Digest, Sha256};
-    if args[0] != "note" { return Err(USAGE.trim().into()); }
-    let mut body = json!({});
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--json" { i += 1; continue; }
-        let (flag, inline) = args[i].split_once('=').map_or((args[i].as_str(), None), |(k, v)| (k, Some(v)));
-        let (key, max) = match flag {
-            "--chose" => ("chose", 200), "--rule" => ("rule", 240),
-            "--over" => ("over", 200), "--repository" => ("repository", 201), "--event" => ("event", 120),
-            _ => return Err(format!("Unknown option: {}\n{USAGE}", args[i])),
-        };
-        let value = match inline {
-            Some(v) => v,
-            None => { i += 1; args.get(i).filter(|v| !v.starts_with("--")).map(String::as_str)
-                .ok_or_else(|| format!("{flag} requires a value."))? }
-        };
-        if value.trim().is_empty() || value.chars().count() > max {
-            return Err(format!("{flag} must contain 1 to {max} characters."));
-        }
-        if key == "repository" && !valid_repository(value) { return Err("--repository must be owner/name (at most 201 characters).".into()); }
-        body[key] = value.into();
-        i += 1;
-    }
-    for key in ["chose", "rule"] {
-        if body.get(key).is_none() { return Err(format!("--{key} is required.")); }
-    }
-    if body.get("repository").is_none() {
-        if let Some(repository) = crate::health::github_repository(&io.cwd.to_string_lossy()) { body["repository"] = repository.into(); }
-    }
-    if body.get("event").is_none() {
-        // A serialized tuple preserves field boundaries and distinguishes absent values.
-        let bytes = serde_json::to_vec(&json!([body["chose"], body["rule"], body["over"], body["repository"]])).unwrap();
-        body["event"] = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>().into();
-    }
-    Ok(body)
-}
-
-fn note(args: &[String], io: &Io) -> Result<Value, String> {
-    let body = note_body(args, io)?;
-    if opted_out(io) { return Err("Taste is disabled by IMPECCABLE_NO_TASTE.".into()); }
-    let login = "Run impeccable login to sign in with taste access.";
-    let account = Account::from_env(&io.env)?;
-    let mut session = Session::load_quietly(&account).map_err(|e| match e {
-        SessionError::NotSignedIn | SessionError::Expired => login.to_string(),
-        _ => e.to_string(),
-    })?;
-    if !session.state.scopes.iter().any(|s| s == "taste:write") { return Err(login.into()); }
-    let url = format!("{}/cli/v1/taste/calls", account.issuer);
-    let value = session.call(|c, token| c.post_json(&url, token, body.clone())).map_err(|e| match e {
-        SessionError::NotSignedIn | SessionError::Expired | SessionError::Api(ApiError::Status { status: 401 | 403, .. }) => login.to_string(),
-        _ => e.to_string(),
-    })?;
-    if !matches!(value["outcome"].as_str(), Some("recorded" | "duplicate" | "paused" | "full")) {
-        return Err("The account service returned an invalid taste outcome.".into());
-    }
-    Ok(value)
 }

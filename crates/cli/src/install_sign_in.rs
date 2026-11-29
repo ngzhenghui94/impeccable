@@ -1,7 +1,6 @@
 //! The end of `impeccable install` on a terminal: once the skills are in, offer the
 //! sign-in, and after a fresh one set up what the plan includes. That covers the MCP
-//! server for each coding agent, the repository's first scan and, from Pro up on a Mac,
-//! Impeccable Loop. Each part is the verb that already does it; this only offers and
+//! server for each coding agent and, from Pro up on a Mac, Impeccable Loop. Each part is the verb that already does it; this only offers and
 //! sequences them.
 //!
 //! An install with `-y` or outside a terminal (most are run by a coding agent) ends
@@ -10,11 +9,11 @@
 use impeccable_common::Io;
 use std::io::Write;
 
-const HINT: &str = "Optional: npx impeccable login keeps your critiques and audits in your Impeccable account. It's free, and creates the account if you're new.\n";
+const HINT: &str = "Optional: npx impeccable login connects your agents to your Impeccable account's tools and taste. It's free, and creates the account if you're new.\n";
 
 const OFFER: &str =
-    "\nSign in to keep your critiques and audits in your Impeccable account and see this
-repository on your Home. No account yet? Signing in creates one.
+    "\nSign in to connect your agents to your Impeccable account's tools and taste.
+No account yet? Signing in creates one.
 ";
 
 #[derive(Debug, PartialEq)]
@@ -43,12 +42,7 @@ fn loop_offered(mac: bool, plan_includes_loop: bool, installed: bool) -> bool {
     mac && plan_includes_loop && !installed
 }
 
-pub(crate) fn after_install(
-    args: &[String],
-    io: &mut Io,
-    engines: &impeccable_detect::Engines,
-    rule_pack: Option<&'static dyn impeccable_core::rule_pack::RulePack>,
-) {
+pub(crate) fn after_install(args: &[String], io: &mut Io) {
     if !impeccable_account::OFFER_SIGN_IN {
         return;
     }
@@ -64,7 +58,7 @@ pub(crate) fn after_install(
         End::Offer if impeccable_account::has_sign_in(io) => return,
         End::Offer => {}
     }
-    offer_sign_in(io, engines, rule_pack);
+    offer_sign_in(io);
 }
 
 /// The offer prints after install's own "Done!", so its init step is said again,
@@ -75,11 +69,7 @@ fn init_next(io: &mut Io) {
     );
 }
 
-fn offer_sign_in(
-    io: &mut Io,
-    engines: &impeccable_detect::Engines,
-    rule_pack: Option<&'static dyn impeccable_core::rule_pack::RulePack>,
-) {
+fn offer_sign_in(io: &mut Io) {
     // At a terminal, install's own choice; anything else the plain question.
     let yes = match impeccable_common::steps::Steps::new(io) {
         Some(mut steps) => {
@@ -108,8 +98,6 @@ fn offer_sign_in(
         init_next(io);
         return;
     };
-    crate::setup_report::schedule(io);
-
     // The MCP server for each coding agent; an entry already there is kept.
     let (connected, report, _) = crate::loop_connect::connect_mcp(io, None);
     match connected {
@@ -120,7 +108,6 @@ fn offer_sign_in(
             "{e}\nRun impeccable loop connect --mcp-only once that is sorted.\n"
         )),
     }
-    crate::router::scan_after_login(io, engines, rule_pack);
 
     let includes_loop = impeccable_account::setup_status::read_for(io, &account)
         .as_ref()

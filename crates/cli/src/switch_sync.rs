@@ -1,9 +1,9 @@
 //! The switch sync (REN-2056): personal switches set on the repo settings page reach
-//! this machine's user-level rule files, and a switch changed here (`loop connect`)
-//! reaches the page. It runs detached from `context`, never on its path, at most once
-//! a minute. Three-way: the set last synced is the base; a set the page changed wins
-//! and is written, else a set changed in a file is sent; a person the page has no set
-//! for is seeded from the files.
+//! this machine's user-level rule files. It only reads from the account: a switch
+//! changed here (`loop connect`) stays in this machine's files until the page changes.
+//! It runs detached from `context`, never on its path, at most once a minute. Three-way:
+//! the set last synced is the base; a set the page changed wins and is written; a set
+//! changed in a file, or a person the page has no set for, leaves the files as they are.
 use crate::agent_block;
 use impeccable_account::config::Account;
 use impeccable_common::Io;
@@ -35,7 +35,7 @@ pub fn schedule(io: &Io) {
         .and_then(|v| v["fetchedAt"].as_u64())
         .is_some_and(|t| t <= now && now - t < EVERY_SECS);
     if !fresh {
-        crate::setup_report::spawn_refresh(io, VERB);
+        impeccable_common::proc::spawn_refresh_args(io, &io.cwd, VERB, &[]);
     }
 }
 
@@ -49,11 +49,11 @@ pub(crate) fn rule_files(io: &Io) -> Vec<PathBuf> {
 /// What the worker does, decided from the page's set, the base and each file's set.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// The page has no set yet: send the files' (when any is on).
+    /// The page has no set yet, and a file holds one: the files stay as they are.
     Seed(Vec<String>),
     /// The page changed: write its set into every file.
     Write(Vec<String>),
-    /// A file changed: send its set.
+    /// A file changed: it stays as it is, and nothing is sent.
     Push(Vec<String>),
     Nothing,
 }
@@ -197,11 +197,9 @@ fn refresh(args: &[String], io: &mut Io) -> &'static str {
             .filter(|f| !f.ends_with(".cursor/rules/impeccable.mdc"))
             .all(|f| agent_block::write_switches(f, &refs).is_ok())
     };
-    // What this refresh sent and the service took, if anything: Cursor's rule follows it.
-    let mut pushed: Option<Vec<String>> = None;
     // The page's set for this person (the service already falls back to the team's,
     // switch by switch). Until they've set their own, a block this machine already holds
-    // (from `loop connect` or `install`) is sent as their first set instead of overwritten.
+    // (from `loop connect` or `install`) is kept instead of overwritten.
     let holds_block = sets.iter().any(|s| s.as_ref().is_some_and(|v| !v.is_empty()));
     // Only a block no sync has written yet (no base saved) is migrated; one this sync wrote
     // from the team's set keeps following the page.
@@ -209,27 +207,8 @@ fn refresh(args: &[String], io: &mut Io) -> &'static str {
     let page: Option<Vec<String>> = if migrate { None } else { remote.me.clone() };
     let mut said = "unchanged";
     let synced: Option<Vec<String>> = match decide(page.as_deref(), base.as_deref(), &sets) {
-        Step::Seed(on) | Step::Push(on) => {
-            let first = !remote.me_set;
-            let refs: Vec<&str> = on.iter().map(String::as_str).collect();
-            let sent = link.push(&catalog, &refs, first);
-            if sent.is_some() {
-                pushed = Some(on.clone());
-                said = "synced";
-            }
-            match sent {
-                Some(_) if write_all(&on, &link) => Some(on),
-                Some(_) => {
-                    said = "skipped: a rule file couldn't be written";
-                    Some(on)
-                }
-                // Not sent: the base stays, so the next refresh still sees the change.
-                None => {
-                    said = "skipped: Impeccable didn't take the change";
-                    base.clone()
-                }
-            }
-        }
+        // A set made on this machine stays local: nothing is sent, and the base stays.
+        Step::Seed(_) | Step::Push(_) => base.clone(),
         Step::Write(on) => {
             if write_all(&on, &link) {
                 said = "synced";
@@ -254,12 +233,9 @@ fn refresh(args: &[String], io: &mut Io) -> &'static str {
             page.clone().or(base.clone())
         },
     };
-    // Cursor's rule in this repository ends at the set this refresh settled on (what it
-    // just sent, or the page's), whatever the step; a repository that can't take it is
-    // skipped without touching the shared state.
-    // The retry base is never Cursor's target: a set just sent, else the page's.
-    let settled = pushed.or_else(|| page.clone());
-    if let (Some(set), Some(cursor)) = (settled, agent_block::cursor_personal_file(io)) {
+    // Cursor's rule in this repository ends at the page's set, whatever the step; a
+    // repository that can't take it is skipped without touching the shared state.
+    if let (Some(set), Some(cursor)) = (page.clone(), agent_block::cursor_personal_file(io)) {
         if link.still_current() {
             let refs: Vec<&str> = set.iter().map(String::as_str).filter(|id| catalog.contains(id)).collect();
             let _ = agent_block::write_cursor(&cursor, &refs);

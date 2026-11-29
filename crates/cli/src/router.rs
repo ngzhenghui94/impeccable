@@ -6,64 +6,9 @@ use impeccable_common::Io;
 pub type InstalledPack =
     impeccable_core::rule_pack::RulePackSet<dyn impeccable_html::StaticRulePack>;
 
-// Buffer only finite commands that emit one JSON document. Live polling,
-// servers and generation must expose stdout while they are still running.
-fn buffers_upload_json(args: &[String], io: &Io) -> bool {
-    if !args.iter().any(|a| matches!(a.as_str(), "--json" | "-json"))
-        || args.iter().any(|a| a == "--stream")
-    {
-        return false;
-    }
-    args.first().is_some_and(|verb| match verb.as_str() {
-        "detect" | "foundations" | "live-accept" => true,
-        "critique-storage" | "audit-storage" => args.get(1).is_some_and(|a| a == "write"),
-        v if v.starts_with("live") => false,
-        v => !matches!(v, "hook" | "hook-before-edit") && is_scan(args, io),
-    })
-}
-
-
 /// Route a CLI invocation using this build's hooks. Callers own stream flushing
 /// and process exit; registry registration is process-wide and idempotent.
 pub fn run(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
-    if buffers_upload_json(args, io) {
-        let (mut capture, cap) = Io::captured("", io.cwd.clone(), io.env.clone());
-        std::mem::swap(&mut io.stdout, &mut capture.stdout);
-        let (code, mut urls) = impeccable_account::receipt::capture(|| run_inner(args, io, pack));
-        std::mem::swap(&mut io.stdout, &mut capture.stdout);
-        if args.iter().any(|a| matches!(a.as_str(), "--quiet" | "--github")) {
-            urls.clear();
-        }
-        let out = cap.stdout.borrow();
-        let value = serde_json::from_slice::<serde_json::Value>(&out).or_else(|e| {
-            if matches!(args.first().map(String::as_str), Some("critique-storage" | "audit-storage")) && code == 0 {
-                let text = String::from_utf8_lossy(&out);
-                let text = text.trim();
-                // Reports off writes no file: say so, never as a path a script would read.
-                Ok(match text.strip_prefix("REPORTS OFF:") {
-                    Some(_) => serde_json::json!({"saved": false, "reportsOff": true, "message": text}),
-                    None => serde_json::json!({"path": text}),
-                })
-            } else { Err(e) }
-        });
-        if let Ok(mut value) = value {
-            // Foundations leads when a scan saved several pages (receipt::saved_first).
-            if let Some(url) = urls.first() {
-                if value.is_array() { value = serde_json::json!({"findings": value}); }
-                if value.is_object() {
-                    value["savedTo"] = url.as_str().into();
-                    if urls.len() > 1 { value["savedPages"] = serde_json::json!(urls); }
-                }
-            }
-            io.out(&format!("{}\n", serde_json::to_string_pretty(&value).unwrap()));
-        } else { io.out(&String::from_utf8_lossy(&out)); }
-        return code;
-    }
-    run_inner(args, io, pack)
-}
-
-
-fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
     pack.install();
     let html = impeccable_html::StaticHtmlEngine {
         static_rule_pack: pack.static_rule_pack,
@@ -89,7 +34,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         }
     }
     // A small allowlist excludes every hook and internal verb. All I/O beyond
-    // the cheap daily gate belongs to a detached process.
+    // the cheap gates belongs to a detached process.
     if matches!(
         verb,
         "context"
@@ -102,7 +47,6 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             | "update"
             | "check"
     ) {
-        crate::setup_report::schedule(io);
         let focus = if verb == "context" {
             impeccable_context::taste::request_focus(rest, io)
         } else if verb == "detect" {
@@ -110,12 +54,12 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             let args = target.map(|t| vec!["--target".into(), t.clone()]).unwrap_or_default();
             impeccable_context::taste::request_focus(&args, io)
         } else { None };
-        if let Some(repo) = impeccable_account::health::github_repository(&io.cwd.to_string_lossy()) {
+        if let Some(repo) = impeccable_account::repo::github_repository(&io.cwd.to_string_lossy()) {
             io.env.insert("IMPECCABLE_TASTE_REPOSITORY".into(), repo);
         } else {
             io.env.remove("IMPECCABLE_TASTE_REPOSITORY");
         }
-        crate::setup_report::schedule_taste(io, focus);
+        schedule_taste(io, focus);
         if verb == "context" {
             crate::switch_sync::schedule(io);
         }
@@ -144,7 +88,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             0
         }
         "motion-capture" => impeccable_browser::motion::run(rest, io),
-        "detect" => detect(rest, io, &engines, pack.rule_pack),
+        "detect" => impeccable_detect::cli::run_detect_with_pack(rest, io, &engines, pack.rule_pack),
         "foundations" => crate::foundations::run(rest, io, &engines, pack.rule_pack),
         "ignores" | "ignore" => impeccable_detect::run_ignores(rest, io),
         // Account sign-in. These never dispatch to the Pro engine.
@@ -153,20 +97,12 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             // Help exits 0 too; only a finished sign-in earns the follow-ups.
             let help = rest.iter().any(|a| a == "--help" || a == "-h");
             if code == 0 && !help {
-                crate::setup_report::schedule(io);
-                scan_after_login(io, &engines, pack.rule_pack);
                 crate::loop_install::after_login(io);
                 sign_in_summary(io);
-                // Every upload kind starts off (REN-2530): the person learns where to choose.
-                let line = impeccable_account::uploads::after_login(io);
-                io.err(&line);
             }
             code
         }
-        "setup" => impeccable_account::setup::run(rest, io),
-        "setup-report" => crate::setup_report::run(io),
         "logout" => impeccable_account::run_logout(rest, io),
-        "uploads" => impeccable_account::uploads::run(rest, io),
         "whoami" => impeccable_account::run_whoami(rest, io),
         "status" => {
             // What the Impeccable block holds in each agent's rule file (REN-2056), read here.
@@ -177,11 +113,6 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         "taste" => impeccable_account::taste::run(rest, io),
         "taste-refresh" => impeccable_account::taste::run_refresh(rest, io),
         "world" => impeccable_account::world::run(rest, io),
-        "critique-frames" => crate::critique_frames::run(rest, io),
-        "critiques-refresh" => impeccable_account::critiques::run_refresh(rest, io),
-        "critiques" => impeccable_account::critiques::run(rest, io),
-        "health" => impeccable_account::health::run(rest, io),
-        "health-design-refresh" => impeccable_account::health::run_design_refresh(rest, io),
         // Background Pro renewal (pro dispatch spawns it). Not in --help.
         "pro-refresh" => impeccable_account::pro::run_refresh(rest, io),
         "skills" => {
@@ -208,7 +139,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             // Install ends by offering the sign-in, or naming it when an agent ran it (`crate::install_sign_in`).
             if code == 0 {
                 register_browser_host(rest, io);
-                crate::install_sign_in::after_install(rest, io, &engines, pack.rule_pack);
+                crate::install_sign_in::after_install(rest, io);
             }
             code
         }
@@ -227,30 +158,8 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         "detect-csp" => impeccable_context::run_detect_csp(rest, io),
         "palette" => impeccable_context::run_palette(rest, io),
         "surface-brief" => impeccable_context::run_surface_brief(rest, io),
-        "critique-storage" => {
-            let mut saved = None;
-            let code = impeccable_context::critique_storage::run_with_saved(rest, io, &mut |s| {
-                saved = Some(s)
-            });
-            if let Some(snapshot) = saved {
-                let quiet = rest
-                    .iter()
-                    .any(|a| matches!(a.as_str(), "--quiet" | "--json" | "-json" | "--github"));
-                impeccable_account::critiques::after_save(io, &snapshot, impeccable_account::critiques::Report::Critique, quiet);
-            }
-            code
-        }
-        "audit-storage" => {
-            let mut saved = None;
-            let code = impeccable_context::critique_storage::run_audit_with_saved(rest, io, &mut |s| {
-                saved = Some(s)
-            });
-            if let Some(snapshot) = saved {
-                let quiet = rest.iter().any(|a| matches!(a.as_str(), "--quiet" | "--json" | "-json" | "--github"));
-                impeccable_account::critiques::after_save(io, &snapshot, impeccable_account::critiques::Report::Audit, quiet);
-            }
-            code
-        }
+        "critique-storage" => report_json(rest, io, impeccable_context::critique_storage::run),
+        "audit-storage" => report_json(rest, io, impeccable_context::critique_storage::run_audit),
         "embed-prompt" => impeccable_context::run_embed_prompt(rest, io),
         "signals" | "context-signals" => impeccable_context::run_signals(rest, io),
         "doctor" => impeccable_context::run_doctor(rest, io),
@@ -321,34 +230,11 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             impeccable_hook::run_hook_before_edit_with_pack(rest, io, engines.html, pack.rule_pack)
         }
         "hooks" | "hook-admin" => impeccable_hook::run_hook_admin(rest, io),
-        // A successful variant accept records the prototyping session (REN-1917), after its result is out.
-        v if v.starts_with("live") => impeccable_live::run_with_accepted(v, rest, io, &mut |io, a| {
-            let json = rest.iter().any(|a| matches!(a.as_str(), "--json" | "-json"));
-            let silent = rest.iter().any(|a| matches!(a.as_str(), "--quiet" | "--github"));
-            let quiet = json || silent;
-            // live-poll streams unbuffered, so its accepted event carries the page itself (REN-2403).
-            // The upload runs on its own thread: the event waits two seconds at most, even when
-            // DNS stalls (ureq leaves lookups unbounded), and a slow upload still finishes behind it.
-            if json && v.ends_with("poll") {
-                let (cwd, env) = (io.cwd.clone(), io.env.clone());
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let (mut io, _) = Io::captured("", cwd, env);
-                    let (_, urls) = impeccable_account::receipt::capture(|| {
-                        impeccable_account::prototypes::after_accept_quiet(&mut io, &a.session_id, &a.root, &a.target, a.variants, (&a.accepted_at, a.accepted_ms), true)
-                    });
-                    let _ = tx.send(urls.into_iter().next());
-                });
-                let url = rx.recv_timeout(std::time::Duration::from_secs(2)).ok().flatten();
-                return url.filter(|_| !silent);
-            }
-            impeccable_account::prototypes::after_accept_quiet(io, &a.session_id, &a.root, &a.target, a.variants, (&a.accepted_at, a.accepted_ms), quiet);
-            None
-        }),
+        v if v.starts_with("live") => impeccable_live::run(v, rest, io),
         // `npx impeccable src/` shorthand: a path-shaped, flag, URL, or existing
         // first arg is a detect target (cli.js looksLikeDetectTarget).
         v if impeccable_detect::looks_like_detect_target(v, &io.cwd.to_string_lossy()) => {
-            detect(args, io, &engines, pack.rule_pack)
+            impeccable_detect::cli::run_detect_with_pack(args, io, &engines, pack.rule_pack)
         }
         "init" => {
             io.err(impeccable_detect::INIT_MESSAGE);
@@ -363,164 +249,6 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
     }
 }
 
-/// `detect`, then design health's upload of a full scan once the output is
-/// out (`impeccable_account::health`: it never changes the output or the
-/// exit code). Hook scans don't come through here.
-fn detect(
-    args: &[String],
-    io: &mut Io,
-    engines: &impeccable_detect::Engines,
-    rule_pack: Option<&'static dyn impeccable_core::rule_pack::RulePack>,
-) -> i32 {
-    use std::io::Write;
-    // Most runs can't upload (not signed in, CI, opted out): those don't
-    // pay for a report.
-    if !impeccable_account::health::wanted(io) {
-        let quiet = args.iter().any(|a| matches!(a.as_str(), "--quiet" | "--json" | "-json" | "--github"));
-        if !quiet && impeccable_account::health::ready(io) {
-            match impeccable_account::critiques::opt_out_nudge(io, &io.cwd) {
-                Some(line) => io.err(&line),
-                None => impeccable_account::uploads::skipped(io, impeccable_account::uploads::Kind::Health, quiet),
-            }
-        }
-        return impeccable_detect::cli::run_detect_with_pack(args, io, engines, rule_pack);
-    }
-    let started = std::time::SystemTime::now();
-    let mut report = None;
-    let code =
-        impeccable_detect::cli::run_detect_reporting(args, io, engines, rule_pack, &mut report);
-    if let Some(full) = report {
-        let _ = io.stdout.flush();
-        let _ = io.stderr.flush();
-        let foundations = crate::foundations::from_scan(
-            &full.root,
-            &full,
-            impeccable_account::health::foundations_wanted(io),
-        );
-        let scan = health_scan(full, foundations, started);
-        let quiet = args
-            .iter()
-            .any(|a| matches!(a.as_str(), "--quiet" | "--json" | "-json" | "--github"));
-        impeccable_account::health::after_scan(io, &scan, quiet);
-    }
-    code
-}
-
-/// Right after a sign-in, once per repository from this machine: the full
-/// scan and upload a signed-in `impeccable detect` makes, so the repository
-/// is in the person's account at once (its foundations upload founds a Pro
-/// or Team city). Only the local detector runs; the person sees one line,
-/// and nothing here changes the sign-in's exit code.
-pub(crate) fn scan_after_login(
-    io: &mut Io,
-    engines: &impeccable_detect::Engines,
-    rule_pack: Option<&'static dyn impeccable_core::rule_pack::RulePack>,
-) -> &'static str {
-    use impeccable_account::health;
-    use std::io::Write;
-    // CI, sync turned off, the `scan` switch off (every switch starts off), a
-    // telemetry opt-out, or a grant that can't record a repository: say nothing.
-    if !health::wanted_at_sign_in(io) || !health::can_record(io) {
-        return "skipped";
-    }
-    let cwd = io.cwd.display().to_string();
-    let root = match health::repo_top_in_time(&cwd) {
-        Ok(Some(root)) => root,
-        Ok(None) => {
-            io.err("Not in a repository, so nothing was scanned. Run impeccable detect in one to add it to your account.\n");
-            return "skipped";
-        }
-        Err(()) => {
-            io.err("Git didn't answer in time, so nothing was scanned. Run impeccable detect here to add this repository to your account.\n");
-            return "skipped";
-        }
-    };
-    if health::first_scan_done(&io.env, &root) {
-        return "already";
-    }
-    // A person at a terminal watches it scan in place (impeccable_common::steps); anything else gets the plain lines.
-    let steps = impeccable_common::steps::Steps::new(io);
-    let scanning = match &steps {
-        Some(steps) => Some(steps.progress(io, "Scanning this repository (Ctrl-C skips it)")),
-        None => {
-            io.err("\nScanning this repository for your account (Ctrl-C skips it)...\n");
-            None
-        }
-    };
-    let _ = io.stderr.flush();
-    let started = std::time::SystemTime::now();
-    let mut report = None;
-    // The findings stay off the terminal: the line below sums them up.
-    let out = std::mem::replace(&mut io.stdout, Box::new(std::io::sink()));
-    let err = std::mem::replace(&mut io.stderr, Box::new(std::io::sink()));
-    // Scan from the root, as `detect` there would: config, ignores and the
-    // design system are read from the working directory, not a subdirectory.
-    let cwd = std::mem::replace(&mut io.cwd, std::path::PathBuf::from(&root));
-    let args = [root.clone(), "--json".to_string()];
-    let _ = impeccable_detect::cli::run_detect_reporting(&args, io, engines, rule_pack, &mut report);
-    io.cwd = cwd;
-    io.stdout = out;
-    io.stderr = err;
-    let Some(full) = report else {
-        drop(scanning);
-        io.err("Couldn't scan this repository. Run impeccable detect here to add it to your account.\n");
-        return "failed";
-    };
-    let (findings, files) = (full.findings.len(), full.files_scanned);
-    let foundations = crate::foundations::from_scan(&full.root, &full, health::foundations_wanted(io));
-    // Counted as Home counts them, so the two say the same number.
-    let to_fix = foundations.values().filter(|s| *s == "failing").count();
-    let scan = health_scan(full, foundations, started);
-    // What the upload says (the notices) waits under the finished step, so it never breaks the line still drawing.
-    let (synced, said) = match &steps {
-        Some(steps) => steps.held(io, |io| health::after_sign_in_scan(io, &scan)),
-        None => (health::after_sign_in_scan(io, &scan), vec![]),
-    };
-    let plural = |n: usize, one: &str| {
-        if n == 1 {
-            format!("1 {one}")
-        } else {
-            format!("{n} {one}s")
-        }
-    };
-    let mut found = format!("{} in {files} files", plural(findings, "finding"));
-    if to_fix > 0 {
-        found.push_str(&format!(", {} to fix", plural(to_fix, "foundation")));
-    }
-    let recorded = synced.recorded();
-    if let (Some(steps), Some(scanning)) = (&steps, scanning) {
-        let sent = if synced.named { "its name, finding counts" } else { "finding counts" };
-        if recorded {
-            scanning.done(steps, io, &format!("Added this repository: {found}"), &[&format!("Sent {sent} and foundations checks, never your code or file names.")]);
-            steps.details(io, &said);
-            match impeccable_account::config::Account::from_env(&io.env).ok().and_then(|a| a.home_url()) {
-                Some(url) => steps.link(io, "See it in Foundations:", &format!("{url}/-/foundations")),
-                None => steps.details(io, &["Find it under Foundations in your Impeccable account.".to_string()]),
-            }
-        } else {
-            scanning.failed(steps, io, &format!("Scanned this repository ({found})"), &["Couldn't add it to your account just now. Run impeccable detect here to try again."]);
-        }
-        set_last_scan(found);
-        return if recorded { "done" } else { "failed" };
-    }
-    if recorded {
-        // Foundations lists a person's own repositories from any space they're in.
-        let find = match impeccable_account::config::Account::from_env(&io.env).ok().and_then(|a| a.home_url()) {
-            Some(url) => format!("See it in Foundations:\n{url}/-/foundations"),
-            None => "Find it under Foundations in your Impeccable account.".to_string(),
-        };
-        let sent = if synced.named { "its name, finding counts" } else { "finding counts" };
-        io.err(&format!(
-            "Added this repository to your account: {found}.\nSent {sent} and foundations checks, never your code or file names.\n{find}\n"
-        ));
-    } else {
-        io.err(&format!(
-            "Scanned this repository ({found}), but couldn't add it to your account just now. Run impeccable detect here to try again.\n"
-        ));
-    }
-    if recorded { "done" } else { "failed" }
-}
-
 /// A person at a terminal ends a sign-in on one tidy summary of where things stand; anything else ends as before.
 pub(crate) fn sign_in_summary(io: &mut Io) {
     let Some(steps) = impeccable_common::steps::Steps::new(io) else {
@@ -530,49 +258,44 @@ pub(crate) fn sign_in_summary(io: &mut Io) {
     if let Ok(account) = impeccable_account::config::Account::from_env(&io.env) {
         rows.push(("Account", account.display_name()));
     }
-    if let Some(found) = last_scan() {
-        rows.push(("This repository", found));
-    }
     if let Some(said) = crate::loop_install::last_loop() {
         rows.push(("Loop", said));
     }
     steps.summary(io, "You're signed in", &rows);
 }
 
-/// What the first scan found, for the closing summary of the sign-in it followed.
-static LAST_SCAN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-fn set_last_scan(found: String) {
-    if let Ok(mut s) = LAST_SCAN.lock() {
-        *s = Some(found);
+/// `critique-storage` / `audit-storage`: `write ... --json` prints one JSON object, `{"path"}` for a
+/// written report, or `{"saved": false, "reportsOff": true, "message"}` when reports are off and nothing
+/// was written. Everything else prints as the verb printed it.
+fn report_json(args: &[String], io: &mut Io, verb: fn(&[String], &mut Io) -> i32) -> i32 {
+    let json = args.iter().any(|a| matches!(a.as_str(), "--json" | "-json"));
+    if !json || args.first().is_none_or(|a| a != "write") {
+        return verb(args, io);
     }
-}
-pub(crate) fn last_scan() -> Option<String> {
-    LAST_SCAN.lock().ok().and_then(|s| s.clone())
+    let (mut capture, cap) = Io::captured("", io.cwd.clone(), io.env.clone());
+    std::mem::swap(&mut io.stdout, &mut capture.stdout);
+    let code = verb(args, io);
+    std::mem::swap(&mut io.stdout, &mut capture.stdout);
+    let out = cap.stdout.borrow();
+    let text = String::from_utf8_lossy(&out);
+    if code != 0 {
+        io.out(&text);
+        return code;
+    }
+    let text = text.trim();
+    // Reports off writes no file: say so, never as a path a script would read.
+    let value = match text.strip_prefix("REPORTS OFF:") {
+        Some(_) => serde_json::json!({"saved": false, "reportsOff": true, "message": text}),
+        None => serde_json::json!({"path": text}),
+    };
+    io.out(&format!("{}\n", serde_json::to_string_pretty(&value).unwrap()));
+    code
 }
 
-/// Design health's view of a full scan, with its foundations states.
-pub(crate) fn health_scan(
-    full: impeccable_detect::cli::FullScan,
-    foundations: std::collections::BTreeMap<String, String>,
-    started: std::time::SystemTime,
-) -> impeccable_account::health::Scan {
-    impeccable_account::health::Scan {
-        foundations,
-        root: full.root,
-        files_scanned: full.files_scanned,
-        hits: full
-            .findings
-            .into_iter()
-            .map(|f| impeccable_account::health::Hit {
-                advisory: f.advisory == Some(true),
-                rule: f.antipattern,
-                file: f.file,
-                snippet: f.snippet,
-            })
-            .collect(),
-        ruleset: full.ruleset,
-        engine_version: VERSION.to_string(),
-        started,
+/// Fetch the person's taste in the background when its cache is stale (`impeccable_account::taste`).
+fn schedule_taste(io: &Io, focus: Option<&str>) {
+    if impeccable_account::taste::wanted_for(io, focus) {
+        impeccable_common::proc::spawn_refresh_args(io, &io.cwd, "taste-refresh", &focus.map(|f| vec!["--focus", f]).unwrap_or_default());
     }
 }
 
@@ -626,18 +349,10 @@ const KNOWN_VERBS: &[&str] = &[
     "ignore",
     "login",
     "logout",
-    "uploads",
     "whoami",
     "status",
     "world",
-    "health",
     "foundations",
-    "setup",
-    "setup-report",
-    "health-design-refresh",
-    "critiques",
-    "critiques-refresh",
-    "critique-frames",
     "taste",
     "taste-refresh",
     "pro-refresh",
@@ -777,106 +492,33 @@ mod verb_tests {
 }
 
 #[cfg(test)]
-#[path = "../../account/tests/support/fake.rs"]
-mod receipt_fake;
-
-#[cfg(test)]
-mod receipt_tests {
+mod report_json_tests {
     use super::*;
 
+    // Catches a local report write with --json printing a bare path, or reports off reading as a path.
     #[test]
-    fn report_json_with_reports_off_names_no_path() {
-        let fake = super::receipt_fake::Fake::start();
-        let env = fake.env("receipt-off");
-        let root = std::path::PathBuf::from(&env["IMPECCABLE_HOME"]);
-        std::fs::create_dir_all(root.join(".impeccable")).unwrap();
-        std::fs::write(root.join(".impeccable/config.json"), r#"{"reports":{"enabled":false}}"#).unwrap();
-        std::fs::write(root.join("body.md"), "Report").unwrap();
-        let mut env = env;
-        env.insert("IMPECCABLE_CRITIQUE_META".into(), r#"{"target":"Home","total_score":24,"max_score":40,"p0_count":0,"p1_count":0}"#.into());
-        let (mut io, cap) = Io::captured("", root.clone(), env);
-        let body = root.join("body.md").to_string_lossy().into_owned();
-        let args = ["critique-storage", "write", "home", body.as_str(), "--json"].map(str::to_owned);
-        assert_eq!(run(&args, &mut io, InstalledPack::NONE), 0);
-        let output: serde_json::Value = serde_json::from_slice(&cap.stdout.borrow()).unwrap();
-        assert_eq!(output["reportsOff"], true, "{output}");
-        assert!(output.get("path").is_none(), "{output}");
-    }
-
-    #[test]
-    fn streaming_live_commands_are_never_buffered() {
-        let home = super::receipt_fake::temp_home("receipt-stream-predicate");
-        let (io, _) = Io::captured("", home.clone(), Default::default());
-        for verb in ["live-poll", "live-server", "live-generate", "serve-question", "mcp", "hook"] {
-            std::fs::create_dir_all(home.join(verb)).unwrap();
-            for flags in [vec!["--json"], vec!["--stream", "--json"]] {
-                let args = std::iter::once(verb).chain(flags).map(str::to_owned).collect::<Vec<_>>();
-                assert!(!buffers_upload_json(&args, &io), "{args:?}");
-            }
-        }
-        assert!(buffers_upload_json(&["live-accept".into(), "--json".into()], &io));
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn local_report_json_does_not_require_an_upload() {
-        let home = super::receipt_fake::temp_home("local-report-json");
-        let body = home.join("body.md");
-        std::fs::write(&body, "Report").unwrap();
+    fn report_json_names_the_path_or_that_reports_are_off() {
+        let home = std::env::temp_dir().join(format!("imp-report-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".impeccable")).unwrap();
+        std::fs::write(home.join("body.md"), "Report").unwrap();
+        let body = home.join("body.md").to_string_lossy().into_owned();
+        let env = std::collections::HashMap::from([("IMPECCABLE_HOME".into(), home.to_string_lossy().into_owned())]);
         for verb in ["critique-storage", "audit-storage"] {
-            for opted_out in [false, true] {
-                let mut env = std::collections::HashMap::from([
-                    ("IMPECCABLE_HOME".into(), home.to_string_lossy().into_owned()),
-                ]);
-                if opted_out { env.insert("DO_NOT_TRACK".into(), "1".into()); }
-                let (mut io, cap) = Io::captured("", home.clone(), env);
-                let args = [verb, "write", "home", body.to_str().unwrap(), "--json"].map(str::to_owned);
-                assert_eq!(run(&args, &mut io, InstalledPack::NONE), 0);
-                let value: serde_json::Value = serde_json::from_slice(&cap.stdout.borrow()).unwrap();
-                assert!(std::path::Path::new(value["path"].as_str().unwrap()).is_file());
-                assert_eq!(value.as_object().unwrap().len(), 1);
-                assert!(cap.stderr.borrow().is_empty());
-            }
-        }
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn report_json_carries_the_server_url_without_extra_output() {
-        let fake = super::receipt_fake::Fake::start();
-        fake.knobs.lock().unwrap().critiques = true;
-        let mut env = fake.env("receipt-json");
-        impeccable_account::login(&env, &mut |u| super::receipt_fake::browser(u), std::time::Duration::from_secs(10)).unwrap();
-        let account = impeccable_account::config::Account::from_env(&env).unwrap();
-        impeccable_account::uploads::seed(&account, &impeccable_account::uploads::Kind::ALL);
-        let root = std::path::PathBuf::from(&env["IMPECCABLE_HOME"]);
-        std::fs::write(root.join("body.md"), "Report").unwrap();
-        env.insert("IMPECCABLE_CRITIQUE_META".into(), r#"{"target":"Home","total_score":24,"max_score":40,"p0_count":0,"p1_count":0}"#.into());
-        let (mut io, cap) = Io::captured("", root.clone(), env.clone());
-        let body = root.join("body.md").to_string_lossy().into_owned();
-        let args = ["critique-storage", "write", "home", body.as_str(), "--json"].map(str::to_owned);
-        let code = run(&args, &mut io, InstalledPack::NONE);
-        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&cap.stderr.borrow()));
-        let output: serde_json::Value = serde_json::from_slice(&cap.stdout.borrow()).unwrap();
-        assert!(output["savedTo"].as_str().unwrap().contains("/app/-/critiques?report="));
-        assert!(output["path"].as_str().is_some());
-        assert!(cap.stderr.borrow().is_empty());
-        fake.route("POST", "/cli/v1/critiques", 500, vec![], "{}");
-        let before = fake.hits("/cli/v1/critiques");
-        for verb in ["critique-storage", "audit-storage"] {
-            env.insert("IMPECCABLE_REPORT_META".into(), format!(
-                "{{\"target\":\"Home\",\"total_score\":16,\"max_score\":{},\"p0_count\":0,\"p1_count\":0}}",
-                if verb == "audit-storage" { 20 } else { 40 },
-            ));
-            let (mut io, cap) = Io::captured("", root.clone(), env.clone());
+            let (mut io, cap) = Io::captured("", home.clone(), env.clone());
             let args = [verb, "write", "home", body.as_str(), "--json"].map(str::to_owned);
             assert_eq!(run(&args, &mut io, InstalledPack::NONE), 0);
-            let output: serde_json::Value = serde_json::from_slice(&cap.stdout.borrow()).unwrap();
-            assert!(output["path"].as_str().is_some());
-            assert!(output.get("savedTo").is_none());
-            assert!(cap.stderr.borrow().is_empty());
+            let value: serde_json::Value = serde_json::from_slice(&cap.stdout.borrow()).unwrap();
+            assert!(std::path::Path::new(value["path"].as_str().unwrap()).is_file(), "{value}");
+            assert_eq!(value.as_object().unwrap().len(), 1);
         }
-        assert_eq!(fake.hits("/cli/v1/critiques"), before + 2);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::write(home.join(".impeccable/config.json"), r#"{"reports":{"enabled":false}}"#).unwrap();
+        let (mut io, cap) = Io::captured("", home.clone(), env);
+        let args = ["critique-storage", "write", "home", body.as_str(), "--json"].map(str::to_owned);
+        assert_eq!(run(&args, &mut io, InstalledPack::NONE), 0);
+        let value: serde_json::Value = serde_json::from_slice(&cap.stdout.borrow()).unwrap();
+        assert_eq!(value["reportsOff"], true, "{value}");
+        assert!(value.get("path").is_none());
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

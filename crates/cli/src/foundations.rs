@@ -1,8 +1,6 @@
-//! Foundations: the 18-item roadmap every project needs. A full `detect`
-//! and `impeccable foundations` settle what they can from the project's
-//! files and the detector, and a signed-in CLI with foundations consent
-//! uploads the states (`impeccable_account::health`). An item with no
-//! evidence either way is left out, never sent as a pass.
+//! Foundations: the 18-item roadmap every project needs. `impeccable foundations`
+//! settles what it can from the project's files and the detector. An item with no
+//! evidence either way is left out, never shown as a pass.
 
 mod local;
 
@@ -13,8 +11,7 @@ mod golden;
 use impeccable_common::Io;
 use std::collections::BTreeMap;
 
-/// Every item, in roadmap order: launch, then paying, then scale. The
-/// service rejects a whole upload with an id it doesn't know.
+/// Every item, in roadmap order: launch, then paying, then scale.
 const ITEMS: &[(&str, &str, &str)] = &[
     (
         "secrets-out-of-repo",
@@ -108,29 +105,6 @@ const ITEMS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The states a full scan supports: the project's own files, then the
-/// detector's two classes. A detector failure wins over a file pass.
-pub(crate) fn from_scan(
-    root: &str,
-    full: &impeccable_detect::cli::FullScan,
-    foundations_wanted: bool,
-) -> BTreeMap<String, String> {
-    let mut items: BTreeMap<String, String> = BTreeMap::new();
-    // Only a git work tree's top uploads, and only with foundations
-    // consent: anything else pays nothing here.
-    if !foundations_wanted || !std::path::Path::new(root).join(".git").exists() {
-        return items;
-    }
-    let local = local::scan(std::path::Path::new(root));
-    for (id, s) in &local.items {
-        items.insert(id.to_string(), s.as_str().to_string());
-    }
-    for (id, s) in detector(full, &local) {
-        items.insert(id.to_string(), s.to_string());
-    }
-    items
-}
-
 /// The detector's two classes. A pass means "none found by the scan", and
 /// only where the scan ran those rules on files they can judge.
 fn detector(
@@ -204,12 +178,12 @@ pub(crate) fn run(
     rule_pack: Option<&'static dyn impeccable_core::rule_pack::RulePack>,
 ) -> i32 {
     let mut json = false;
-    let mut quiet = false;
     let mut path = None;
     for a in args {
         match a.as_str() {
             "--json" | "-json" => json = true,
-            "--quiet" | "--github" => quiet = true,
+            // Accepted for scripts; there is nothing extra to silence.
+            "--quiet" | "--github" => {}
             "--help" | "-h" => {
                 io.out(USAGE);
                 return 0;
@@ -234,7 +208,6 @@ pub(crate) fn run(
         io.err(&format!("Not a folder: {}\n", root.display()));
         return 1;
     }
-    let started = std::time::SystemTime::now();
     let local = local::scan(&root);
     // The detector's two classes, through the same full scan `detect` runs,
     // with its output kept off the terminal.
@@ -269,19 +242,6 @@ pub(crate) fn run(
         ));
     } else {
         print_roadmap(io, &items, next, &local);
-    }
-    // Upload exactly as a full `detect` does: only a real full scan, and
-    // only of a git work tree's top (health checks both).
-    if let Some(full) = full {
-        if impeccable_account::health::wanted(io) {
-            let scan = crate::router::health_scan(full, items, started);
-            impeccable_account::health::after_scan(io, &scan, json || quiet);
-        } else if !json && !quiet && impeccable_account::health::ready(io) {
-            match impeccable_account::critiques::opt_out_nudge(io, &io.cwd) {
-                Some(line) => io.err(&line),
-                None => impeccable_account::uploads::skipped(io, impeccable_account::uploads::Kind::Health, false),
-            }
-        }
     }
     0
 }

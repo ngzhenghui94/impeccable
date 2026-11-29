@@ -25,7 +25,7 @@ pub fn named_loop_connect() -> bool {
 /// The read, for the folder at `cwd`. The project key goes along when the
 /// folder has one, so that project comes back marked `current`.
 fn read(session: &mut Session, cwd: &str, env: &std::collections::HashMap<String, String>) -> Result<Value, SessionError> {
-    let key = crate::health::critique_repo(cwd, env).map(|(key, _)| key);
+    let key = crate::repo::repo_key(cwd, env).map(|(key, _)| key);
     let url = format!("{}{PATH}", session.account().issuer);
     session.call(|client, token| {
         let headers: Vec<(&str, &str)> = key.as_deref().map(|k| (PROJECT_HEADER, k)).into_iter().collect();
