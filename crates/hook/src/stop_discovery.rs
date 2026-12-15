@@ -89,11 +89,16 @@ pub fn owning_project(dir: &str, home: &str) -> Option<String> {
     }
 }
 
-/// UI files under `root` modified at or after `since_ms`, newest first.
+fn skip_dir(name: &str) -> bool {
+    name.starts_with('.') || SKIP_DIRS.contains(&name)
+}
+
+/// UI files under both `root` and `session_cwd` modified since `since_ms`, newest first.
 /// Regular files only (a named pipe would block the read), none over
 /// `max_bytes` when that limit is set.
 pub fn changed_since(
     root: &str,
+    session_cwd: &str,
     home: &str,
     env: &std::collections::HashMap<String, String>,
     since_ms: u64,
@@ -107,12 +112,28 @@ pub fn changed_since(
     if real_root.parent().is_none() || real(home).is_some_and(|h| h == real_root) {
         return Vec::new();
     }
-    let root_path = Path::new(root);
+    // An ancestor can own the config and cache without owning the session's
+    // scan scope. Reach the cwd without enumerating siblings or bypassing skips.
+    let cwd = Path::new(session_cwd);
+    let mut start = Path::new(root).to_path_buf();
+    let mut depth = 0;
+    if !start.starts_with(cwd) {
+        let Ok(relative) = cwd.strip_prefix(root) else { return Vec::new() };
+        for part in relative {
+            depth += 1;
+            start.push(part);
+            if depth >= MAX_DEPTH || skip_dir(&part.to_string_lossy())
+                || !start.symlink_metadata().is_ok_and(|m| m.is_dir())
+            {
+                return Vec::new();
+            }
+        }
+    }
     let scripts_in_scope = crate::hook_lib::uses_impeccable(root, env);
     let cutoff = UNIX_EPOCH + std::time::Duration::from_millis(since_ms.saturating_sub(SLACK_MS));
     let mut found: Vec<(SystemTime, String)> = Vec::new();
     let mut visited = 0usize;
-    let mut stack = vec![(root_path.to_path_buf(), 0usize)];
+    let mut stack = vec![(start, depth)];
     while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
@@ -126,7 +147,7 @@ pub fn changed_since(
                 continue;
             }
             if kind.is_dir() {
-                if depth + 1 < MAX_DEPTH && !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
+                if depth + 1 < MAX_DEPTH && !skip_dir(&name) {
                     stack.push((entry.path(), depth + 1));
                 }
                 continue;

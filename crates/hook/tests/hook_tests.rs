@@ -4402,6 +4402,42 @@ fn stop_discovery_covers_a_session_started_inside_a_project() {
 }
 
 #[test]
+fn stop_discovery_does_not_cross_a_shared_parent_into_siblings() {
+    let t = Tmp::new();
+    t.write(".impeccable/config.json", "{}");
+    t.write("site/notes.txt", "no project marker");
+    t.write("site-old/unrelated.css", SIDE_TAB_CSS);
+    t.write("other/package.json", "{}");
+    t.write("other/web.css", SIDE_TAB_CSS);
+    let cwd = jsp::join(&[&t.path(), "site"]);
+    let r = rt(&cwd);
+    let stop = codex_stop(&cwd, &uuid_v7(now_ms() - 60_000));
+    let first = hook::run_stop_hook(&r, &stop);
+    assert_eq!(audit_str(&first.audit, "skipped"), Some("no-touched-files"));
+    t.write("site/src/local.css", SIDE_TAB_CSS);
+    let local = hook::run_stop_hook(&r, &stop);
+    assert!(local.stdout.contains("local.css"), "{} {:?}", local.stdout, local.audit);
+    assert_eq!(local.audit["scannedFiles"], 1);
+}
+
+#[test]
+fn stop_ignores_sibling_discoveries_cached_by_an_earlier_pass() {
+    let t = Tmp::new();
+    let root = t.path();
+    let cwd = jsp::join(&[&root, "site"]);
+    let r = rt(&cwd);
+    let session = uuid_v7(now_ms() - 60_000);
+    let sibling = t.write("other/web.css", SIDE_TAB_CSS);
+    let mut cache = read_cache(&root);
+    touch_file(&mut cache, &session, &sibling);
+    assert!(persist_cache(&r, &root, &cache));
+    t.write("site/local.css", SIDE_TAB_CSS);
+    let result = hook::run_stop_hook(&r, &codex_stop(&cwd, &session));
+    assert!(result.stdout.contains("local.css"), "{}", result.stdout);
+    assert_eq!(result.audit["scannedFiles"], 1);
+}
+
+#[test]
 fn stop_discovery_from_a_dependency_folder_keeps_the_project_skips() {
     let t = Tmp::new();
     let root = t.path();

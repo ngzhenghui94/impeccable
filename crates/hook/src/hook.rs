@@ -858,10 +858,21 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
         // projects never scans them under its settings; each recorded project
         // root walks itself. Discovered files keep their own budget and never
         // push out files the per-edit pass recorded.
-        let cached = touched_files(&root_cache, &session_id);
+        let mut cached = touched_files(&root_cache, &session_id);
+        if !at_session_cwd {
+            // Old Stop passes also cached unrelated discoveries. Only direct
+            // edits can bring a file outside the session folder back into scope.
+            let files = &root_cache["sessions"][&session_id]["files"];
+            cached.retain(|file| {
+                files[file]["editCount"].as_f64().is_some_and(|n| n > 0.0)
+                    || (is_inside_project(rt, file, &session_cwd)
+                        && is_scan_target_inside_project(rt, file, &session_cwd))
+            });
+        }
         let discovered: Vec<String> = match session_start {
             Some(since) if looks_like_project_root(root) => crate::stop_discovery::changed_since(
                 root,
+                &session_cwd,
                 &home,
                 &rt.env,
                 since,
