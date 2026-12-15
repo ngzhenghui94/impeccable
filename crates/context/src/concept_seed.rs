@@ -205,8 +205,11 @@ fn render_challenger(env: &Env, concept: &Value, index: usize) -> String {
             ("CONCEPT_SPARK", &vs(concept, "spark")),
             ("SYSTEM", &system.join("\n")),
             ("CONCEPT_WEBLEVERAGE", &vs(concept, "webLeverage")),
-            ("BOARD", &board),
-            ("HERO", &hero),
+            ("CARDS", &if board.is_empty() {
+                "use cached images only, otherwise rely on the system grammar".into()
+            } else {
+                format!("board {board} · hero {hero}")
+            }),
         ],
     )
 }
@@ -214,8 +217,11 @@ fn render_challenger(env: &Env, concept: &Value, index: usize) -> String {
 /// A dealt challenger's catalog id and its two card images: the QUALITY BAR
 /// line prints them and the roll record carries them, from this one place.
 fn challenger_card(env: &Env, concept: &Value) -> (String, String, String) {
-    let cb = card_base(env);
     let id = vs(concept, "id");
+    if !impeccable_common::online(env) {
+        return (id, String::new(), String::new());
+    }
+    let cb = card_base(env);
     let board = concept.get("cardBoard").filter(|v| crate::staleness::js_truthy(v)).map(value_str).unwrap_or_else(|| format!("{}/{}.webp", cb, id));
     let hero = concept.get("cardHero").filter(|v| crate::staleness::js_truthy(v)).map(value_str).unwrap_or_else(|| format!("{}/{}-hero.webp", cb, id));
     (id, board, hero)
@@ -424,9 +430,7 @@ fn render_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &SeedArgs) -> Re
             compositions: comps.picks,
             composition_match: Some(comps.match_),
         })
-    } else if settled_world.is_some() && !compositions_enabled {
-        // No world candidates will be printed and no composition input needs
-        // the API. The grounded structural deal needs no network request.
+    } else if !impeccable_common::online(env) || (settled_world.is_some() && !compositions_enabled) {
         None
     } else {
         fetch_roll(env, budget, scope, key, mode, grain, platform, reroll, settled_world.is_some()).map(|roll| RollData {
@@ -1100,8 +1104,7 @@ mod tests {
         let k1 = tl(&proj).reference("k1").unwrap();
         assert_eq!((r["scope"].as_str(), r["seed"].as_str(), r["reroll"].as_u64()), (Some("surface"), Some(k1.as_str()), Some(0)));
         assert!(r.get("key").is_none() && r.get("at").is_none(), "{r}");
-        // The record names every challenger the roll printed, with the same
-        // board and hero URLs as its QUALITY BAR line.
+        // Offline catalog rolls keep the IDs for cached images, never remote URLs.
         let (_, out) = seed(&proj, &skill, true, &["--scope", "surface", "--mode", "operate", "--from", "k1"]);
         let worlds = read()["worlds"].as_array().cloned().unwrap();
         assert_eq!(worlds.len(), out.matches("     SOURCE ID: ").count().min(out.matches("     QUALITY BAR: ").count()));
@@ -1109,7 +1112,8 @@ mod tests {
         for w in &worlds {
             let (id, board, hero) = (w["id"].as_str().unwrap(), w["board"].as_str().unwrap(), w["hero"].as_str().unwrap());
             assert!(out.contains(&format!("     SOURCE ID: {id}\n")), "{id}: {out}");
-            assert!(out.contains(&format!("     QUALITY BAR: board {board} · hero {hero}")), "{id}: {out}");
+            assert_eq!((board, hero), ("", ""));
+            assert!(!out.contains("https://"));
         }
         // The safer register prints no challenger, so it records no world.
         seed(&proj, &skill, true, &["--scope", "direction", "--from", "k1", "--reroll", "1", "--register", "safer"]);
@@ -1159,6 +1163,24 @@ mod tests {
         (base, seen)
     }
 
+    #[test]
+    fn offline_roll_uses_grounded_candidates_without_contacting_a_configured_api() {
+        let (proj, skill) = fixture("offline-roll", &[]);
+        let (base, seen) = roll_api();
+        let env = Env::from([
+            ("IMPECCABLE_API_URL".into(), base),
+            ("IMPECCABLE_SKILL_DIR".into(), skill.to_string_lossy().into_owned()),
+            ("HOME".into(), proj.to_string_lossy().into_owned()),
+        ]);
+        let (mut io, cap) = Io::captured("", proj.clone(), env);
+        assert_eq!(run(&["--scope".into(), "direction".into()], &mut io), 0);
+        assert!(seen.lock().unwrap().is_empty());
+        let output = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
+        assert!(output.contains("ASSIGNED INDEX:"));
+        assert!(!output.contains("network-enabled"));
+        std::fs::remove_dir_all(proj.parent().unwrap()).unwrap();
+    }
+
     fn seed_api(proj: &std::path::Path, skill: &std::path::Path, base: &str, args: &[&str]) -> String {
         seed_api_options(proj, skill, base, args, false)
     }
@@ -1169,6 +1191,7 @@ mod tests {
             ("IMPECCABLE_SKILL_DIR".into(), skill.to_string_lossy().into_owned()),
             ("IMPECCABLE_CATALOG_DIR".into(), proj.join("no-such-catalog").to_string_lossy().into_owned()),
             ("IMPECCABLE_API_URL".into(), base.to_string()),
+            ("IMPECCABLE_ONLINE".into(), "1".into()),
             ("IMPECCABLE_API_TIMEOUT".into(), "3000".into()),
             ("HOME".into(), proj.join("home").to_string_lossy().into_owned()),
             ("USERPROFILE".into(), proj.join("home").to_string_lossy().into_owned()),
@@ -1341,6 +1364,7 @@ mod tests {
                     ("IMPECCABLE_SKILL_DIR".into(), skill.to_string_lossy().into_owned()),
                     ("IMPECCABLE_CATALOG_DIR".into(), proj.join("no-such-catalog").to_string_lossy().into_owned()),
                     ("IMPECCABLE_API_URL".into(), base.clone()),
+                    ("IMPECCABLE_ONLINE".into(), "1".into()),
                     ("IMPECCABLE_API_TIMEOUT".into(), "3000".into()),
                     ("IMPECCABLE_NO_STALENESS_CHECK".into(), "1".into()),
                     ("IMPECCABLE_SELF".into(), "impeccable".into()),

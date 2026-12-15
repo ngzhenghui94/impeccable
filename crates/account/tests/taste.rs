@@ -21,7 +21,6 @@ fn refresh_sanitizes_limits_revalidates_and_deletes() {
     let (io, account) = signed_in(&fake, "taste-read");
     let (mut io, cap) = Io::captured("", io.cwd.clone(), io.env.clone());
     let path = account.home.join("taste.json");
-    assert!(taste::wanted(&io));
     let mut rules = vec![
         json!({"id":"bad id","text":"Bad id","direction":"prefer"}),
         json!({"id":"bad-direction","text":"Bad direction","direction":"other"}),
@@ -44,20 +43,17 @@ fn refresh_sanitizes_limits_revalidates_and_deletes() {
     assert!(cached.get("page").is_none());
     assert!(cached["rules"][0].get("source").is_none());
     assert_eq!(cached["etag"], "\"v1\"");
-    assert!(!taste::wanted(&io));
     #[cfg(unix)] {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
     cached["issuer"] = "https://other.invalid".into();
     std::fs::write(&path, cached.to_string()).unwrap();
-    assert!(taste::wanted(&io));
     taste::run_refresh(&[], &mut io);
     assert_eq!(fake.record.lock().unwrap().taste_reads[1], ("limit=12".into(), None));
     cached = read();
     cached["fetchedAt"] = 1.into();
     std::fs::write(&path, cached.to_string()).unwrap();
-    assert!(taste::wanted(&io));
     fake.route("GET", "/cli/v1/taste", 304, vec![], "");
     taste::run_refresh(&[], &mut io);
     let refreshed = read();
@@ -77,7 +73,6 @@ fn refresh_sanitizes_limits_revalidates_and_deletes() {
     }
     std::fs::write(&path, refreshed.to_string()).unwrap();
     io.env.insert("IMPECCABLE_NO_TASTE".into(), "1".into());
-    assert!(!taste::wanted(&io));
     taste::run_refresh(&[], &mut io);
     assert_eq!(read(), refreshed);
     io.env.remove("IMPECCABLE_NO_TASTE");
@@ -94,14 +89,6 @@ fn refresh_sanitizes_limits_revalidates_and_deletes() {
         assert_eq!(now["state"], state);
         assert_eq!(now["rules"], json!([]));
     }
-    // CI never schedules detached work.
-    let mut stale = refreshed.clone();
-    stale["fetchedAt"] = 1.into();
-    std::fs::write(&path, stale.to_string()).unwrap();
-    assert!(taste::wanted(&io));
-    io.env.insert("CI".into(), "1".into());
-    assert!(!taste::wanted(&io));
-    io.env.remove("CI");
     // A new sign-in may be another person: the copy goes.
     std::fs::write(&path, refreshed.to_string()).unwrap();
     login(&io.env, &mut |u| browser(u), Duration::from_secs(10)).unwrap();
@@ -144,7 +131,6 @@ fn focused_reads_are_separate_and_old_servers_fall_back() {
         taste::run_refresh(&["--focus".into(), focus.into()], &mut io);
         let path = account.home.join(format!("taste-{focus}.json"));
         assert!(path.exists());
-        assert!(!taste::wanted_for(&io, Some(focus)));
         let cached: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(cached["repositoryRules"][0]["text"], "Square corners");
     }

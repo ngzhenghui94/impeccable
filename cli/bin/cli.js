@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // `impeccable` npm shim: finds the platform binary and execs it with argv.
-// Order: $IMPECCABLE_BIN, the @impeccable/cli-<os>-<arch> optional dependency,
-// the version-pinned user cache (~/.impeccable/bin/<version>/), then a
-// download into that cache from the public release channel. The cache and the
+// Order: $IMPECCABLE_BIN, the local offline build, then (IMPECCABLE_ONLINE=1
+// only) the platform package, version-pinned user cache, and a download
+// into that cache from the public release channel. The cache and the
 // download are verified against skill/scripts/engine-checksums.txt (shipped in
 // the package); a <binary>.verified stamp holding the manifest digest and the
 // binary's size records that a cached binary passed, until either changes or
@@ -24,7 +24,11 @@ const EXE = OS === 'windows' ? 'impeccable.exe' : 'impeccable';
 const PLATFORM_PKG = `@impeccable/cli-${TARGET}`;
 // The engine version travels as the pinned optionalDependency range.
 const VERSION = String(pkg.optionalDependencies?.[PLATFORM_PKG] || Object.values(pkg.optionalDependencies || {})[0] || '').replace(/^[^\d]*/, '');
-const CACHE_ROOT = process.env.IMPECCABLE_HOME || path.join(os.homedir(), '.impeccable');
+const ONLINE = process.env.IMPECCABLE_ONLINE === '1';
+const PROBING = process.env.IMPECCABLE_LAUNCHER_PROBE;
+const HOME = path.join(os.homedir(), '.impeccable');
+const HOME_BIN = path.join(HOME, 'bin', EXE);
+const CACHE_ROOT = process.env.IMPECCABLE_HOME || HOME;
 const CACHED = path.join(CACHE_ROOT, 'bin', VERSION, EXE);
 const BASE = (process.env.IMPECCABLE_DOWNLOAD_BASE || 'https://github.com/pbakaus/impeccable/releases/download').replace(/\/$/, '');
 const ASSET = `impeccable-${TARGET}${OS === 'windows' ? '.exe' : ''}`;
@@ -96,6 +100,15 @@ async function download() {
 async function locate() {
   const envBin = process.env.IMPECCABLE_BIN;
   if (exists(envBin)) return envBin;
+  if (!PROBING && exists(HOME_BIN)) {
+    const probe = spawnSync(HOME_BIN, ['engine-probe', '--offline'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, IMPECCABLE_LAUNCHER_PROBE: '1' },
+    });
+    if (probe.status === 0 && /^impeccable-offline \S+$/.test(probe.stdout.trim())) return HOME_BIN;
+  }
+  // A stock engine can make background requests even when already installed.
+  if (!ONLINE) return null;
   const fromPkg = fromPackage();
   if (exists(fromPkg)) return fromPkg;
   if (exists(CACHED)) {
@@ -108,8 +121,9 @@ async function locate() {
       try { fs.writeFileSync(STAMP, `${digest} ${fs.statSync(CACHED).size}\n`); } catch { /* read-only cache: verified this run */ }
       return CACHED;
     }
-    process.stderr.write(`impeccable: cannot verify the cached engine ${CACHED} against ${MANIFEST}; downloading engine ${VERSION} again\n`);
+    process.stderr.write(`impeccable: cannot verify the cached engine ${CACHED} against ${MANIFEST}; not using it\n`);
   }
+  if (PROBING) return null;
   return download().catch((err) => { process.stderr.write(`impeccable: ${err.message}\n`); return null; });
 }
 
@@ -123,9 +137,11 @@ if (argv[0] === '--version' || argv[0] === '-v') {
 
 const bin = await locate();
 if (!bin) {
-  process.stderr.write(
-    `impeccable: no binary for ${TARGET}. Install ${PLATFORM_PKG}@${VERSION}, set IMPECCABLE_BIN, `
-    + `or download impeccable-${TARGET} v${VERSION} from ${BASE} into ${CACHED}.\n`,
+  if (PROBING) process.exit(127);
+  process.stderr.write(!ONLINE
+    ? `impeccable: no offline engine found. Install the offline build at ${HOME_BIN} or set IMPECCABLE_BIN. Set IMPECCABLE_ONLINE=1 to allow upstream engines and downloads.\n`
+    : `impeccable: no binary for ${TARGET}. Install ${PLATFORM_PKG}@${VERSION}, set IMPECCABLE_BIN, `
+      + `or download impeccable-${TARGET} v${VERSION} from ${BASE} into ${CACHED}.\n`,
   );
   process.exit(127);
 }

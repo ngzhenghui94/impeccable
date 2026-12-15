@@ -75,7 +75,7 @@ fn describe_io_error(e: &std::io::Error, url: &str, idle: std::time::Duration) -
     }
 }
 
-/// In-memory GET for the small payloads (`/api/commands`, the engine binary
+/// In-memory GET for the small payloads (the engine binary
 /// and its sidecars). Non-2xx → `HTTP <status>`. The bundle itself goes
 /// through `download_file`, which streams to disk. Reads are capped at
 /// [`MAX_DOWNLOAD_BYTES`]; a longer response is an error, not a truncation.

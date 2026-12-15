@@ -2,11 +2,15 @@
 
 The design vocabulary for your coding agent. Steer with `polish` and `bolder`, review with `critique` and `audit`, and catch AI slop before it ships.
 
-From your project root:
+**Offline fork.** Build this checkout, not the upstream npm release. With Rust and Bun dependencies installed:
 
 ```bash
-npx impeccable install
+cargo build --release -p impeccable
+bun run build
+export IMPECCABLE_BIN="$PWD/target/release/impeccable"
 ```
+
+Use the skill for your harness from `dist/universal/` and make `IMPECCABLE_BIN` available to the harness, or place the built binary at `~/.impeccable/bin/impeccable`.
 
 Reload your coding tool, then run `/impeccable init` in your agent (`$impeccable init` on Codex).
 
@@ -120,7 +124,7 @@ The installer detects your coding tools, asks whether to install for this projec
 
 Three tools need one more step before the hook runs. In Codex, open `/hooks` and approve the project hook (again after an update that changes it). In Grok Build, run `/hooks-trust` or launch with `--trust`. In Hermes Agent, the hook is a plugin: run `hermes plugins enable impeccable-design-hook` once. [Allow the hook in your harness](https://impeccable.style/docs/hooks#allow-the-hook-in-your-harness).
 
-Node is only needed for `npx`. The skill itself runs a self-contained engine binary that ships next to it or downloads once into `~/.impeccable/bin/`.
+Node is only needed for `npx`. The skill itself runs a self-contained engine binary from this fork.
 
 <details>
 <summary><b>Claude Code, Copilot, and Grok plugins</b></summary>
@@ -227,11 +231,13 @@ The folders that hold decision-round state (`.impeccable/questions/`, `.impeccab
 
 **Native apps.** Set `## Platform` in `PRODUCT.md` to `ios`, `android`, or `adaptive` (one Flutter or React Native codebase that follows each OS), and the design commands work from Apple's HIG or Material 3 instead of web conventions. `init` asks when it can't tell. `audit` and `adapt` switch to native versions, and the native audit reads SwiftUI, Compose, React Native, or Flutter source directly. The detector, live mode with its `generate` shortcut, and the edit hook stay web-only, because they work on HTML and CSS in a browser.
 
-**Hooks run outside model approval.** In Claude Code, installed command hooks run even when you deny the model's own commands, so the first edit can download the engine. Review installed hooks before unattended runs, or pass `--settings '{"disableAllHooks": true}'` to turn them off for a run. The installer leaves hook entries it didn't add alone.
+**Hooks run outside model approval.** Hooks use the local engine. Review installed hooks before unattended runs. The installer leaves hook entries it didn't add alone.
 
 **Something broken?** `/impeccable doctor` finds stale context files, unused settings, and broken hooks. [Fix setup problems](https://impeccable.style/docs/doctor).
 
-**Network.** When a new design starts, the skill fetches a set of visual directions from the impeccable.style catalog. That request carries the scope, mode, re-roll round and a random seed key the deal is made from. Nothing reports which direction you picked, and your project name, files, code, and `PRODUCT.md` are never sent.
+**Network.** This fork skips automatic updates and account refreshes. Design rolls use `IMPECCABLE_CATALOG_DIR` or grounded candidates from your brief, with cached references only. Set `IMPECCABLE_ONLINE=1` for a single command to allow optional downloads (including an upstream engine if no local build is available), remote rolls, cards or Google Fonts. A remote roll sends the seed, scope, reroll count and any mode, grain and platform. Explicit network commands such as login, account reads, install, check, update, font-fetch, image generation and URL scans still use the network. `taste` can send the GitHub repository name. This is not a network sandbox for your agent or pages you open.
+
+The Chrome extension no longer probes the account server at startup or when signed out. Signed-in panel features use the account service. Background journey polling requires `backgroundCheckIns: true` in extension local storage; pending sign-outs still retry token revocation.
 
 ## Community
 

@@ -1029,6 +1029,7 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
     let mut rules: Vec<String> = Vec::new();
     let mut body_parts: Vec<String> = Vec::new();
     let mut font_links: Vec<String> = Vec::new();
+    let online = impeccable_common::online(&io.env);
     let mut seen_links = std::collections::HashSet::new();
     for rr in spec_regions(spec) {
         if rr.get("kind").and_then(Value::as_str) == Some("band") {
@@ -1059,7 +1060,7 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
                 .unwrap_or_default();
             vars.push(format!("  --r-{id}-cap: {}px;{font_seg}{fam_seg}", cap as i64));
         }
-        if let Some(c) = chosen {
+        if let Some(c) = chosen.filter(|_| online) {
             if let Some(fam) = c.get("family").and_then(Value::as_str) {
                 let key = format!("{fam}:{}", util::fmt_value(c.get("weight").unwrap_or(&Value::Null)));
                 if seen_links.insert(key.clone()) {

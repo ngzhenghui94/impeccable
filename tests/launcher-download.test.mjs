@@ -121,6 +121,11 @@ async function exercise(t, scenario) {
   }
   const tools = path.join(root, 'tools');
   fs.mkdirSync(tools);
+  const offline = scenario === 'offline' || scenario === 'cached-offline';
+  if (offline) {
+    // An older PATH shim may download an engine even for engine-probe.
+    fs.writeFileSync(path.join(tools, name), WINDOWS ? '@echo off\r\necho called>probed\r\n' : '#!/bin/sh\necho called >probed\n', { mode: 0o755 });
+  }
   if (!WINDOWS && scenario === 'github-outage') {
     fs.writeFileSync(path.join(tools, 'curl'), "#!/bin/sh\nprintf '%s' '504 https://release-assets.githubusercontent.com/asset'\nexit 22\n", { mode: 0o755 });
   }
@@ -217,9 +222,10 @@ async function exercise(t, scenario) {
   // Keep system tools, but exclude user/npm PATH candidates and all launcher
   // overrides so the test cannot accidentally execute an installed engine.
   const env = {
-    PATH: WINDOWS ? `${process.env.SystemRoot}\\System32;${process.env.SystemRoot}` : `${tools}:/usr/bin:/bin`,
+    PATH: WINDOWS ? `${tools};${process.env.SystemRoot}\\System32;${process.env.SystemRoot}` : `${tools}:/usr/bin:/bin`,
     HOME: home, USERPROFILE: home, TEMP: root, TMP: root,
     IMPECCABLE_HOME: cache,
+    IMPECCABLE_ONLINE: offline ? undefined : '1',
     IMPECCABLE_DOWNLOAD_BASE: `http://127.0.0.1:${server.address().port}`,
     ...(WINDOWS ? { SystemRoot: process.env.SystemRoot, ComSpec: COMSPEC, PROCESSOR_ARCHITECTURE: scenario === 'arm64-fallback' ? 'ARM64' : 'AMD64' } : {}),
   };
@@ -236,7 +242,9 @@ async function exercise(t, scenario) {
     child.on('error', reject);
     child.on('close', (status, signal) => resolve({ status, signal, stdout, stderr }));
   });
+  if (scenario === 'cached-offline') env.IMPECCABLE_ONLINE = 'true';
   const result = await run();
+  if (offline) assert.equal(fs.existsSync(path.join(root, 'probed')), false, 'no PATH shim probe');
   if (scenario === 'cache-read-only') fs.chmodSync(cacheDir, 0o755);
   if (scenario === 'valid') {
     // The stamp is the whole check on later runs: a hash tool that always
@@ -250,11 +258,20 @@ async function exercise(t, scenario) {
     assert.equal(requests.length, requestCount, 'subsequent runs use the cached engine without network');
   }
   assert.equal(result.signal, null, JSON.stringify(result));
-  const noDownload = scenario === 'github-outage' || scenario.startsWith('cache-') || scenario.startsWith('no-manifest')
+  const noDownload = offline || scenario === 'github-outage' || scenario.startsWith('cache-') || scenario.startsWith('no-manifest')
     || ['cached-unstamped', 'cached-empty-stamp', 'cached-foreign-stamp', 'cached-digest-only-stamp', 'cached-stamp-trusted'].includes(scenario);
   assert.equal(requests.length, noDownload ? 0 : scenario.startsWith('outage-') ? 3 : 1,
     'cache failures, a missing digest and a verified cache make no request; other scenarios download once');
   return { ...result, survivors, files: fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).sort() : [], requests, cacheDir };
+}
+
+for (const scenario of ['offline', 'cached-offline']) {
+  test(`launcher refuses stock engines, PATH probes and downloads: ${scenario}`, async t => {
+    const result = await exercise(t, scenario);
+    assert.equal(result.status, 127, JSON.stringify(result));
+    assert.match(result.stderr, /IMPECCABLE_BIN.*IMPECCABLE_ONLINE=1/);
+    assert.deepEqual(result.files, scenario === 'offline' ? [] : [BIN]);
+  });
 }
 
 for (const scenario of ['cache-directory-failure', 'cache-write-failure', 'download-failure', 'transport-failure']) {
@@ -440,6 +457,7 @@ test('cmd launcher runs a .cmd engine shim found on PATH', { skip: WINDOWS ? fal
     PATH: `${tools};${process.env.SystemRoot}\\System32;${process.env.SystemRoot}`,
     HOME: home, USERPROFILE: home, TEMP: root, TMP: root,
     IMPECCABLE_HOME: path.join(root, 'cache'),
+    IMPECCABLE_ONLINE: '1',
     SystemRoot: process.env.SystemRoot,
     ComSpec: COMSPEC,
     PROCESSOR_ARCHITECTURE: 'AMD64',
@@ -486,8 +504,9 @@ test('cmd launcher forwards engine exit code through cmd /c', { skip: WINDOWS ? 
   }
 });
 
-for (const [probeStatus, trusted] of [[0, true], [1, false]]) {
-  test(`sh launcher ${trusted ? 'runs' : 'skips'} a home binary whose engine-probe exits ${probeStatus}`, { skip: WINDOWS ? 'POSIX launcher probe' : false }, async t => {
+for (const [probeStatus, online] of [[0, true], [1, true], [0, false], [1, false]]) {
+  const trusted = probeStatus === 0;
+  test(`sh launcher ${online ? 'online' : 'offline'} ${trusted ? 'runs' : 'skips'} a home binary whose engine-probe exits ${probeStatus}`, { skip: WINDOWS ? 'POSIX launcher probe' : false }, async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-launcher-probe-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const scripts = path.join(root, 'scripts');
@@ -499,9 +518,13 @@ for (const [probeStatus, trusted] of [[0, true], [1, false]]) {
     fs.writeFileSync(path.join(scripts, 'engine-checksums.txt'), `0.0.0-test ${ASSET} ${HASH}\n`);
     const launcher = path.join(scripts, 'impeccable');
     fs.copyFileSync(path.join(ROOT, 'skill/scripts/impeccable'), launcher);
-    // Prints the handshake marker either way; only the exit status differs.
+    // Match the requested handshake even on failure: the exit status matters.
     fs.writeFileSync(path.join(homeBin, 'impeccable'),
-      `#!/bin/sh\nif [ "$1" = engine-probe ]; then echo impeccable-engine 0.0.0-test; exit ${probeStatus}; fi\necho home-engine-ran\n`,
+      `#!/bin/sh\nif [ "$1" = engine-probe ]; then
+  if [ "$2" = --offline ]; then echo impeccable-offline 0.0.0-test; else echo impeccable-engine 0.0.0-test; fi
+  exit ${probeStatus}
+fi
+echo home-engine-ran\n`,
       { mode: 0o755 });
     const requests = [];
     const server = http.createServer((req, res) => {
@@ -515,6 +538,7 @@ for (const [probeStatus, trusted] of [[0, true], [1, false]]) {
       PATH: '/usr/bin:/bin',
       HOME: home,
       IMPECCABLE_HOME: path.join(root, 'cache'),
+      IMPECCABLE_ONLINE: online ? '1' : undefined,
       IMPECCABLE_DOWNLOAD_BASE: `http://127.0.0.1:${server.address().port}`,
     };
     const result = await new Promise((resolve, reject) => {
@@ -532,7 +556,7 @@ for (const [probeStatus, trusted] of [[0, true], [1, false]]) {
     } else {
       assert.equal(result.status, 127, JSON.stringify(result));
       assert.doesNotMatch(result.stdout, /home-engine-ran/);
-      assert.equal(requests.length, 1, 'a failed probe falls through to the pinned download');
+      assert.equal(requests.length, online ? 1 : 0, 'only an online run falls through to the pinned download');
     }
   });
 }
@@ -544,7 +568,7 @@ const SIBLING_DIR = ASSET.slice('impeccable-'.length).replace(/\.exe$/, '');
 // Args for a run that reaches the cached engine (a copy of cmd.exe on Windows).
 const CACHED_ARGS = WINDOWS ? ['/d', '/c', 'echo verified-engine'] : ['engine-probe'];
 
-async function runWithSibling(t, { version, probeStatus = 0, mode = 0o755, cached = false, args = ['engine-probe'] }) {
+async function runWithSibling(t, { version, probeStatus = 0, mode = 0o755, cached = false, args = ['engine-probe'], offline = false }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-launcher-sibling-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   // A space and a parenthesis, as in C:\\Program Files (x86).
@@ -589,6 +613,7 @@ async function runWithSibling(t, { version, probeStatus = 0, mode = 0o755, cache
     PATH: WINDOWS ? `${process.env.SystemRoot}\\System32;${process.env.SystemRoot}` : '/usr/bin:/bin',
     HOME: home,
     IMPECCABLE_HOME: cache,
+    IMPECCABLE_ONLINE: offline ? undefined : '1',
     IMPECCABLE_DOWNLOAD_BASE: `http://127.0.0.1:${server.address().port}`,
     ...(WINDOWS ? { USERPROFILE: home, TEMP: root, TMP: root, SystemRoot: process.env.SystemRoot, ComSpec: COMSPEC, PROCESSOR_ARCHITECTURE: 'AMD64' } : {}),
   };
@@ -606,6 +631,13 @@ async function runWithSibling(t, { version, probeStatus = 0, mode = 0o755, cache
   assert.equal(result.signal, null, JSON.stringify(result));
   return { ...result, requests };
 }
+
+test('a matching version alone cannot qualify a sibling for offline use', async t => {
+  const result = await runWithSibling(t, { version: '0.0.0-test', offline: true });
+  assert.equal(result.status, 127, JSON.stringify(result));
+  assert.match(result.stderr, /no offline engine/);
+  assert.deepEqual(result.requests, []);
+});
 
 test('launcher runs a sibling engine that reports the pinned version', async t => {
   const result = await runWithSibling(t, { version: '0.0.0-test' });
@@ -727,7 +759,7 @@ test('sh launcher reaches a cached engine starting almost no processes', { skip:
   const result = spawnSync('/bin/sh', [path.join(scripts, 'impeccable'), 'engine-probe'], {
     encoding: 'utf8',
     cwd: project,
-    env: { PATH: tools, HOME: path.join(root, 'home'), IMPECCABLE_HOME: path.join(root, 'cache') },
+    env: { PATH: tools, HOME: path.join(root, 'home'), IMPECCABLE_HOME: path.join(root, 'cache'), IMPECCABLE_ONLINE: '1' },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), `verified-engine cwd=${fs.realpathSync(project)} skill=${root}`,
@@ -765,7 +797,7 @@ for (const [arch, manifestAsset] of [['AMD64', 'impeccable-windows-x64.exe'], ['
     }
     const result = spawnSync('/bin/sh', [path.join(scripts, 'impeccable'), 'engine-probe'], {
       encoding: 'utf8',
-      env: { PATH: tools, HOME: path.join(root, 'home'), IMPECCABLE_HOME: path.join(root, 'cache'), OS: 'Windows_NT', PROCESSOR_ARCHITECTURE: arch },
+      env: { PATH: tools, HOME: path.join(root, 'home'), IMPECCABLE_HOME: path.join(root, 'cache'), IMPECCABLE_ONLINE: '1', OS: 'Windows_NT', PROCESSOR_ARCHITECTURE: arch },
     });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), 'windows-engine');
@@ -794,9 +826,9 @@ for (const form of WINDOWS ? ['absolute'] : ['absolute', 'relative']) {
     fs.writeFileSync(path.join(scripts, 'VERSION'), '0.0.0-test\n');
     if (WINDOWS) {
       fs.copyFileSync(process.execPath, sibling);
-      fs.writeFileSync(path.join(project, 'engine-probe.js'), "console.log('impeccable-engine 0.0.0-test');\n");
+      fs.writeFileSync(path.join(project, 'engine-probe.js'), "console.log(process.argv[2] === '--offline' ? 'impeccable-offline 0.0.0-test' : 'impeccable-engine 0.0.0-test');\n");
     } else {
-      fs.writeFileSync(sibling, '#!/bin/sh\necho impeccable-engine 0.0.0-test\n', { mode: 0o755 });
+      fs.writeFileSync(sibling, '#!/bin/sh\nif [ "$2" = --offline ]; then echo impeccable-offline 0.0.0-test; else echo impeccable-engine 0.0.0-test; fi\n', { mode: 0o755 });
     }
     // On POSIX the file sh opens is named `skill\scripts\impeccable`, next to the directory.
     const launcher = WINDOWS ? path.join(scripts, 'impeccable') : `${scripts}\\impeccable`;

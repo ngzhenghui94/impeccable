@@ -1,7 +1,7 @@
 //! The switch sync (REN-2056): personal switches set on the repo settings page reach
 //! this machine's user-level rule files. It only reads from the account: a switch
 //! changed here (`loop connect`) stays in this machine's files until the page changes.
-//! It runs detached from `context`, never on its path, at most once a minute. Three-way:
+//! Only `switches-refresh` runs this sync. Three-way:
 //! the set last synced is the base; a set the page changed wins and is written; a set
 //! changed in a file, or a person the page has no set for, leaves the files as they are.
 use crate::agent_block;
@@ -10,9 +10,6 @@ use impeccable_common::Io;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-const VERB: &str = "switches-refresh";
-const EVERY_SECS: u64 = 60;
-
 fn cache_path(account: &Account) -> PathBuf {
     account.home.join("switches.json")
 }
@@ -20,23 +17,6 @@ fn cache_path(account: &Account) -> PathBuf {
 fn read_cache(account: &Account) -> Option<Value> {
     let v: Value = serde_json::from_slice(&std::fs::read(cache_path(account)).ok()?).ok()?;
     (v["issuer"] == account.issuer).then_some(v)
-}
-
-/// File-only gate for `context`: signed in, not CI, not switched off, not fetched in
-/// the last minute.
-pub fn schedule(io: &Io) {
-    let off = |k: &str| io.env.get(k).is_some_and(|v| !v.is_empty());
-    if off("CI") || off("IMPECCABLE_NO_SWITCH_SYNC") || !impeccable_account::sign_in_recorded(io) {
-        return;
-    }
-    let Ok(account) = Account::from_env(&io.env) else { return };
-    let now = impeccable_account::session::now();
-    let fresh = read_cache(&account)
-        .and_then(|v| v["fetchedAt"].as_u64())
-        .is_some_and(|t| t <= now && now - t < EVERY_SECS);
-    if !fresh {
-        impeccable_common::proc::spawn_refresh_args(io, &io.cwd, VERB, &[]);
-    }
 }
 
 /// Every agent's user-level rule file on this machine (`agent_block::user_rule_files`).
@@ -115,11 +95,7 @@ fn worker_lock(account: &Account) -> Option<impl Drop> {
     None
 }
 
-/// Hidden detached worker: silent and best effort. Anything it can't read or check
-/// leaves the files, the page and the base as they were.
-/// The sync itself. `context` throttles it to once a minute (`schedule`); started
-/// directly it always runs. `--now` is how Loop starts it on a change notice (REN-2056):
-/// accepted, and the same as no flag.
+/// Explicit sync. Loop passes `--now` on a change notice to wait for an in-flight refresh.
 pub fn run_refresh(args: &[String], io: &mut Io) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         io.out("Usage: impeccable switches-refresh [--now]\n");

@@ -294,7 +294,7 @@ fn sign_in(io: &mut Io, no_browser: bool, skip: Skip) -> LoginOutcome {
         return match result {
             Ok(done) => {
                 // The plan's lines under the step, as the plain path prints them.
-                let ((), plan) = steps.held(io, |io| report_after_sign_in(io, &done, &env));
+                let ((), plan) = steps.held(io, |io| report_after_sign_in(io, &done));
                 finish(io, waiting.take(), &format!("Signed in to {}", done.account.display_name()), true);
                 steps.details(io, &plan);
                 LoginOutcome::SignedIn(done.account)
@@ -308,7 +308,7 @@ fn sign_in(io: &mut Io, no_browser: bool, skip: Skip) -> LoginOutcome {
     match result {
         Ok(done) => {
             io.err(&format!("Signed in to {}.\n", done.account.display_name()));
-            report_after_sign_in(io, &done, &env);
+            report_after_sign_in(io, &done);
             LoginOutcome::SignedIn(done.account)
         }
         Err(e) => {
@@ -318,23 +318,16 @@ fn sign_in(io: &mut Io, no_browser: bool, skip: Skip) -> LoginOutcome {
     }
 }
 
-/// What a fresh sign-in's plan includes, said after it: Pro rules refreshed, or the plan.
-fn report_after_sign_in(io: &mut Io, done: &LoggedIn, env: &std::collections::HashMap<String, String>) {
-    {
-        {
-            match &done.entitlement {
-                Ok(Entitlement { pro: true, .. }) => {
-                    let outcome = pro::refresh(&done.account, &pro::verify::pinned_keys(&env));
-                    pro::report(io, &outcome);
-                }
-                Ok(_) => {
-                    pro::settle(&done.account, done.login, false);
-                    report_entitlement(io, &done.entitlement);
-                }
-                Err(_) => report_entitlement(io, &done.entitlement),
-            }
+/// Signing in doesn't authorize a separate engine download.
+fn report_after_sign_in(io: &mut Io, done: &LoggedIn) {
+    if let Ok(e) = &done.entitlement {
+        if e.pro {
+            io.err("Pro rules: included. Run `impeccable pro-refresh` to download them.\n");
+            return;
         }
+        pro::settle(&done.account, done.login, false);
     }
+    report_entitlement(io, &done.entitlement);
 }
 
 /// `login` on a machine already signed in to this account: say so and stop, with no

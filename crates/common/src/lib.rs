@@ -24,6 +24,11 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
+/// Optional network requests require explicit opt-in, even with custom endpoints.
+pub fn online(env: &HashMap<String, String>) -> bool {
+    env.get("IMPECCABLE_ONLINE").is_some_and(|v| v == "1")
+}
+
 /// The process environment entries whose names and values are valid UTF-8.
 ///
 /// Unix permits arbitrary bytes in both halves of an environment entry, while

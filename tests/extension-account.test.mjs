@@ -142,7 +142,12 @@ const fakeIndexedDB = (records, disk = {}) => {
       later(() => { req.result = value(); req.onsuccess?.(); later(() => (disk.aborts ? tx.onabort?.() : tx.oncomplete?.())); });
       return req;
     };
-    const unlessAborted = (change) => () => { if (!disk.aborts) change(); };
+    const unlessAborted = (change) => () => {
+      if (!disk.aborts) {
+        change();
+        if (!records.size) disk.cleared?.();
+      }
+    };
     tx.objectStore = () => ({ get: (key) => ask(() => records.get(key)), put: (value, key) => ask(unlessAborted(() => records.set(key, value))), delete: (key) => ask(unlessAborted(() => records.delete(key))) });
     return tx;
   };
@@ -312,12 +317,9 @@ describe('account worker', () => {
     sidePanel: { async open(where) { panels.push(where); }, async setPanelBehavior({ openPanelOnActionClick }) { toolbar.push({ openPanelOnActionClick }); }, async setOptions({ enabled }) { offered.push(enabled); } },
     identity: { getRedirectURL: (path) => `https://ext.chromiumapp.org/${path}`, async launchWebAuthFlow() { return ''; } },
   };
-  // The worker's start asks the server whether sign-in is on offer: told no here, before any test, so its start never
-  // checks in on a later test's server (nor reaches a real one).
-  let probed;
-  const started = new Promise((resolve) => { probed = resolve; });
-  globalThis.fetch = async (url) => { if (String(url).endsWith('/me?probe=1')) probed(); return json(404, {}); };
-  const loaded = import('../extension/account/worker.js').then(() => started);
+  const startupRequests = [];
+  globalThis.fetch = async (url) => { startupRequests.push(url); return json(404, {}); };
+  const loaded = import('../extension/account/worker.js').then(settle);
   const ask = (message, sender) => new Promise((resolve) => { for (const listener of listeners) listener(message, sender, resolve); });
 
   const fromPanel = { id: 'ext', url: 'chrome-extension://ext/walks/panel/panel.html' };
@@ -333,6 +335,23 @@ describe('account worker', () => {
     });
   }
 
+  it('starts, handles a stale alarm and shows sign-in without probing the server', async () => {
+    await loaded;
+    alarms.set('check-in', { periodInMinutes: 0.5 });
+    for (const listener of heard.alarm) listener({ name: 'check-in' });
+    await settle();
+    assert.equal(alarms.has('check-in'), false);
+    const record = records.get(ISSUER);
+    records.delete(ISSUER);
+    try {
+      const answer = await ask({ account: 'status' }, fromPanel);
+      assert.equal(answer.signedIn, false);
+      assert.deepEqual(startupRequests, []);
+    } finally {
+      records.set(ISSUER, record);
+    }
+  });
+
   it('tells the popup sign-in is off when the server answers 404, and nothing else', async () => {
     await loaded;
     globalThis.fetch = async () => json(404, {});
@@ -346,7 +365,8 @@ describe('account worker', () => {
   const fromPopup = { id: 'ext', url: 'chrome-extension://ext/popup/popup.html' };
   // "Walk this tab", against a stand-in account server that speaks the start door, signed in on a stand-in disk.
   const records = new Map([[ISSUER, kept(ISSUER, 'refresh-walk')]]);
-  globalThis.indexedDB = fakeIndexedDB(records);
+  const disk = {};
+  globalThis.indexedDB = fakeIndexedDB(records, disk);
   const HANDOFF = { v: 1, outing: 'o9', socket: 'wss://impeccable.reviews/api/outings/o9/socket', ticket: 'ticket-0123456789', persona: { name: 'Ines', role: '' }, errand: { name: '', goal: 'Read the top story.', doneWhen: [] }, url: 'https://news.example.com/', allow: [] };
   const posted = [];
   const cancelled = [];
@@ -378,7 +398,10 @@ describe('account worker', () => {
       if (url.startsWith(`${ISSUER}/extension/v1/waiting`)) { asked.push([url.slice(ISSUER.length), init.method ?? 'GET', init.headers.authorization]); return init.method ? json(down ? 503 : 204, null) : json(200, { journeys }); }
       return json(404, {});
     };
-    // Signed in with Pro: the alarm is kept, every half minute.
+    // Signing in alone doesn't authorize the periodic check-in.
+    await ask({ account: 'status' }, fromPopup);
+    assert.equal(alarms.has('check-in'), false);
+    local.backgroundCheckIns = true;
     await ask({ account: 'status' }, fromPopup);
     assert.deepEqual(alarms.get('check-in'), { periodInMinutes: 0.5 });
     const tick = () => Promise.all(heard.alarm.map((listener) => listener({ name: 'check-in' }))).then(settle);
@@ -403,6 +426,7 @@ describe('account worker', () => {
     await tick();
     assert.deepEqual(asked.slice(3), [no('o7'), GET, no('o7'), GET]);
     assert.equal(notices.length, 1);
+    delete local.backgroundCheckIns;
   });
 
   // Before any walk (a walk under way keeps the icon on its panel too). Chrome offers no side panel to an account without Pro.
@@ -441,7 +465,10 @@ describe('account worker', () => {
     dispatch({ type: 'stop' });
     globalThis.fetch = served;
     await ask({ account: 'status' }, fromPopup);
+    // Do not seed the next login until the asynchronous revocation has committed.
+    const signedOut = new Promise((resolve) => { disk.cleared = resolve; });
     await ask({ account: 'sign-out' }, fromPopup);
+    await signedOut;
     assert.deepEqual(toolbar.filter((step) => 'popup' in step), []);
     assert.deepEqual([toolbar.filter((step) => 'openPanelOnActionClick' in step).map((step) => step.openPanelOnActionClick), offered.filter((on) => on === false)], [[true], []]);
     records.set(ISSUER, kept(ISSUER, 'refresh-walk'));

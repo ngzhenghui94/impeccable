@@ -62,16 +62,6 @@ pub fn focus(args: &[String], ctx: &crate::context::Ctx) -> Option<&'static str>
     None
 }
 
-pub fn request_focus(args: &[String], io: &impeccable_common::Io) -> Option<&'static str> {
-    let mut options = crate::target_args::parse_target_options(args, false).ok()?;
-    let cwd = io.cwd.to_string_lossy();
-    if let Some(target) = &options.target_path {
-        options.target_path = Some(crate::context::resolve_target_path(&cwd, target, &io.env));
-    }
-    let ctx = crate::context::load_context(&cwd, &options, &io.env);
-    focus(args, &ctx)
-}
-
 pub fn disabled(env: &HashMap<String, String>) -> bool {
     env.get("IMPECCABLE_NO_TASTE")
         .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -209,7 +199,6 @@ mod tests {
         let mut env = HashMap::from([
             ("IMPECCABLE_HOME".into(), home.to_string_lossy().into_owned()),
             ("HOME".into(), home.to_string_lossy().into_owned()),
-            ("IMPECCABLE_NO_UPDATE_CHECK".into(), "1".into()),
             ("IMPECCABLE_NO_STALENESS_CHECK".into(), "1".into()),
         ]);
         let path = home.join("taste.json");

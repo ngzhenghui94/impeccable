@@ -29,10 +29,11 @@ let issuer = PRODUCTION;
 const chosen = chrome.storage.local.get('accountServer').then(({ accountServer }) => {
   if (issuerAllowed(accountServer, UNPACKED)) issuer = accountServer;
 }, () => undefined).then(() => session.recover()).catch(() => undefined);
-// Signed in with Impeccable Pro, the toolbar icon opens the side panel rather than the popup: from the worker's start,
-// by the server's word (`status`); out of its reach, by the sign-in kept on disk.
-// The worker's start is also a check-in for journeys an agent asked for (waiting.js).
-void chosen.then(() => status()).then((answer) => checkedIn(answer, { start: true })).catch(() => undefined);
+// A saved login is not permission to poll for journeys in the background.
+const polling = async () => (await chrome.storage.local.get('backgroundCheckIns').catch(() => ({}))).backgroundCheckIns === true;
+void chosen.then(async () => {
+  if (await polling()) await status().then((answer) => checkedIn(answer, { start: true }));
+}).catch(() => undefined);
 
 const session = createSession({
   fetch: (...args) => fetch(...args),
@@ -44,13 +45,18 @@ const session = createSession({
 
 const agent = checkIns({ session, chrome, issuer: () => issuer });
 // A build without these permissions has no such APIs: the rest of the worker (the detector, walks) still starts.
-chrome.alarms?.onAlarm.addListener((alarm) => { if (alarm.name === ALARM) void chosen.then(() => agent.checkIn()); });
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm.name === ALARM) void chosen.then(async () => (await polling()) ? agent.checkIn() : agent.keep(false)).catch(() => undefined);
+});
 chrome.notifications?.onButtonClicked.addListener((notice, button) => { void chosen.then(() => agent.pressed(notice, button)).catch(() => undefined); });
 chrome.notifications?.onClicked.addListener((notice) => { void chosen.then(() => agent.pressed(notice)).catch(() => undefined); });
 /** Signed in with Pro, by the server's word now: true, false, or null when it is not known (out of reach). */
 const proOf = (answer) => (answer.signedIn === false || answer.pro === false ? false : answer.signedIn === true && answer.pro === true ? true : null);
 /** A check-in for an `answer` that says signed in with Pro (waiting.js). */
-const checkedIn = (answer, how) => { if (proOf(answer) === true) void agent.checkIn(how); return answer; };
+const checkedIn = async (answer, how) => {
+  if (proOf(answer) === true && await polling()) void agent.checkIn(how);
+  return answer;
+};
 
 /** Whether the account signed in had Pro at the last clear answer: null signed out, or not known. */
 let hadPro = null;
@@ -59,7 +65,7 @@ async function status() {
   const answer = await account();
   const signedIn = await session.signedIn().catch(() => false);
   const pro = signedIn ? proOf(answer) : null;
-  void agent.keep(signedIn ? pro : false).catch(() => undefined);
+  await agent.keep(signedIn && await polling() ? pro : false).catch(() => undefined);
   // Pro bought while signed in: its welcome page, as after a first sign-in with Pro (once, `welcomeSeen`).
   if (hadPro === false && pro === true) void welcome(answer);
   if (pro !== null || !signedIn) hadPro = pro;
@@ -69,10 +75,10 @@ async function status() {
 
 async function account() {
   await chosen;
-  session.retry();
   const server = UNPACKED ? { server: issuer, unpacked: true } : {};
-  if (!(await session.available())) return { ok: true, available: false, ...server };
   if (!(await session.signedIn())) return { ok: true, available: true, signedIn: false, ...server };
+  session.retry();
+  if (!(await session.available())) return { ok: true, available: false, ...server };
   const me = await session.me();
   return me ? { ok: true, available: true, signedIn: true, email: me.email, pro: me.pro, ...server } : { ok: true, available: true, signedIn: await session.signedIn(), ...server };
 }

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Impeccable launcher. Runs the platform binary shipped next to this script:
 #   <this dir>/bin/<os>-<arch>/impeccable
-# Order: $IMPECCABLE_BIN, the sibling binary, ~/.impeccable/bin/impeccable,
-# the version-pinned cache, then `impeccable` on PATH. Never needs Node.
+# Order: $IMPECCABLE_BIN, ~/.impeccable/bin/impeccable, the sibling binary.
+# Only with IMPECCABLE_ONLINE=1: the release cache, PATH, then a download.
 # The unversioned home binary and the PATH candidate are validated with the
 # engine-probe handshake first: the retired 3.x npm CLI also installed a bin
 # named `impeccable`, and exec'ing it would fail every verb with
@@ -18,20 +18,23 @@
 # No path hashes on every run: hooks run this launcher on every edit.
 set -eu
 
-# True when the candidate answers the engine handshake (prints
-# "impeccable-engine <version>", exit 0). Quiet and fast (<100ms).
-# IMPECCABLE_LAUNCHER_PROBE marks the child as a probe: a copy of this
-# launcher reached recursively (e.g. symlinked onto PATH as `impeccable`)
-# then skips its own probes and refuses to download, so probing stays cheap
-# and can never loop.
+# Never recurse through another launcher or download during a probe.
+[ -z "${IMPECCABLE_LAUNCHER_PROBE:-}" ] || exit 127
+# Stock engines also answer engine-probe, but ignore --offline.
 probe_ok() {
-  probe_out=$(IMPECCABLE_LAUNCHER_PROBE=1 "$1" engine-probe 2>/dev/null) || return 1
+  if [ "${IMPECCABLE_ONLINE:-}" = 1 ]; then
+    marker=impeccable-engine
+    set -- "$1" engine-probe
+  else
+    marker=impeccable-offline
+    set -- "$1" engine-probe --offline
+  fi
+  probe_out=$(IMPECCABLE_LAUNCHER_PROBE=1 "$@" 2>/dev/null) || return 1
   case "$probe_out" in
-    impeccable-engine*) probe_version=${probe_out#impeccable-engine }; return 0 ;;
+    "$marker "?*) probe_version=${probe_out#* }; return 0 ;;
   esac
   return 1
 }
-probing=${IMPECCABLE_LAUNCHER_PROBE:-}
 # Space, tab and CR, made once: hooks run this launcher on every edit and turn
 # end, and every process it starts before the engine costs real time on a busy
 # Windows machine (#1237), so the hot path below sticks to shell builtins.
@@ -135,25 +138,32 @@ case "${sys##* }" in
   *) arch=unknown ;;
 esac
 
-version=""
-[ -f "$dir/VERSION" ] && { IFS="$ws" read -r version _ < "$dir/VERSION" || :; }
-bin="$dir/bin/$os-$arch/impeccable"
-[ "$os" = windows ] && bin="$bin.exe"
-
-# Lost the executable bit in transit (zip extraction, some copiers).
-if [ -f "$bin" ] && { [ -x "$bin" ] || chmod +x "$bin" 2>/dev/null; }; then
-  if [ -n "$probing" ] || [ -z "$version" ] || { probe_ok "$bin" && [ "$probe_version" = "$version" ]; }; then
-    exec "$bin" "$@"
-  fi
-  echo "impeccable: skipping $bin: it reports engine ${probe_version:-unknown} but this skill pins $version; delete it to stop this warning" >&2
-fi
-# On Windows (an MSYS/Git Bash shell) the cached names carry .exe so this
-# launcher and impeccable.cmd share one cache.
+# On Windows (an MSYS/Git Bash shell) both launchers use the same .exe.
 exe=""
 [ "$os" = windows ] && exe=".exe"
 home_bin="${HOME:-/nonexistent}/.impeccable/bin/impeccable$exe"
-if [ -z "$probing" ] && [ -x "$home_bin" ] && probe_ok "$home_bin"; then
+if [ -x "$home_bin" ] && probe_ok "$home_bin"; then
   exec "$home_bin" "$@"
+fi
+
+version=""
+[ -f "$dir/VERSION" ] && { IFS="$ws" read -r version _ < "$dir/VERSION" || :; }
+bin="$dir/bin/$os-$arch/impeccable$exe"
+
+# Lost the executable bit in transit (zip extraction, some copiers).
+if [ -f "$bin" ] && { [ -x "$bin" ] || chmod +x "$bin" 2>/dev/null; }; then
+  if probe_ok "$bin" && { [ -z "$version" ] || [ "$probe_version" = "$version" ]; }; then
+    exec "$bin" "$@"
+  fi
+  if [ "${IMPECCABLE_ONLINE:-}" = 1 ] || [ -n "${probe_version:-}" ]; then
+    echo "impeccable: skipping $bin: it reports engine ${probe_version:-unknown} but this skill pins $version" >&2
+  fi
+fi
+# Release binaries may perform background requests. Even probing a PATH
+# candidate can trigger a download through an older npm shim.
+if [ "${IMPECCABLE_ONLINE:-}" != 1 ]; then
+  echo "impeccable: no offline engine found. Install the offline build at $home_bin or set IMPECCABLE_BIN. Set IMPECCABLE_ONLINE=1 to allow upstream engines and downloads." >&2
+  exit 127
 fi
 # Version-pinned user cache, filled by the download below or by `impeccable update`.
 cache_root="${IMPECCABLE_HOME:-${HOME:-/nonexistent}/.impeccable}"
@@ -176,7 +186,7 @@ if [ -n "$version" ] && [ -x "$cached" ]; then
   fi
   echo "impeccable: cannot verify the cached engine $cached against $manifest; not using it" >&2
 fi
-if [ -z "$probing" ] && command -v impeccable >/dev/null 2>&1 && probe_ok impeccable; then
+if command -v impeccable >/dev/null 2>&1 && probe_ok impeccable; then
   exec impeccable "$@"
 fi
 
@@ -245,10 +255,6 @@ check_download() {
     exit 127
   fi
 }
-if [ -n "$probing" ]; then
-  # Inside another launcher's probe: no download, fail fast and quiet.
-  exit 127
-fi
 if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
   base="${IMPECCABLE_DOWNLOAD_BASE:-https://github.com/pbakaus/impeccable/releases/download}"
   url="$base/engine-v$version/$asset"

@@ -1,4 +1,6 @@
-# Runtime environment the binary reads (context crate)
+# Runtime environment the binary reads
+
+This fork is offline by default. Only `IMPECCABLE_ONLINE=1` enables optional network requests for engine downloads, concept rolls, reference cards and font rendering. Endpoint overrides and saved logins do not opt in. Explicit network commands such as login, install, check, update, fetching a font, generating an image, or scanning a URL can still contact the requested service.
 
 The JS scripts learned two things from their own file location that a single
 binary cannot: which harness built them (`lib/provider.mjs`) and where the
@@ -7,13 +9,13 @@ skill's `reference/` and `SKILL.md` live (`../reference`, `../SKILL.md`).
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `IMPECCABLE_SKILL_DIR` | The skill directory (holds `SKILL.md`, `reference/`, `scripts/`). Used for the native platform references `context` inlines, the local version in the update check, `pin`'s `command-metadata.json`, and `concept-seed`'s default catalog dir (`<skill>/scripts`). | Walk up from the executable's directory until a directory containing `reference/ios.md` is found (the binary ships at `<skill>/scripts/bin/<os>-<arch>/`). None if nothing matches: native refs are then skipped silently, like a missing file in the JS. |
+| `IMPECCABLE_SKILL_DIR` | The skill directory (holds `SKILL.md`, `reference/`, `scripts/`). Used for the native platform references `context` inlines, `pin`'s `command-metadata.json`, and `concept-seed`'s default catalog dir (`<skill>/scripts`). | Walk up from the executable's directory until a directory containing `reference/ios.md` is found (the binary ships at `<skill>/scripts/bin/<os>-<arch>/`). None if nothing matches: native refs are then skipped silently, like a missing file in the JS. |
 | `IMPECCABLE_PROVIDER_ID` | The build provider id (`claude-code`, `codex`, `cursor`, ...). Selects the hook manifest paths `context` and `doctor` inspect and the `$`/`/` command prefix (`$` only for `codex`). | Derived from the skill dir's harness folder (`<root>/.codex/skills/impeccable` -> `codex`); otherwise `source`, which is what the JS reads in a source checkout. |
 | `IMPECCABLE_SELF` | How to spell this binary in printed commands where the JS printed `node <scripts>/<script>.mjs` (`context`'s MANUAL_DETECTOR_REQUIRED, IMAGE_GEN_AVAILABLE, SURFACE_CONTEXT_AVAILABLE, MONOREPO_TARGET_REQUIRED, `serve-question --start`'s follow-up line). Printed as `<self> <verb>`; a Windows `.cmd` path that has to be quoted (one containing spaces, or any quoted hook spelling) is printed as `& '<path>' <verb>` (a PowerShell literal, `'` doubled) so PowerShell runs it (`impeccable_common::launcher`, #744). | The executable path. |
 | `IMPECCABLE_SEED_SALT` | Pins the salt seed references are computed under (`impeccable_common::seed`), so tests and the oracle print stable references. Never set it in normal use: the per-user salt is what keeps a committed reference from being computed out of a key. | The contents of `~/.impeccable/seed-salt`, 128 random bits created on first use. |
 
 Everything else is the JS contract's own environment (`IMPECCABLE_CONTEXT_DIR`,
-`IMPECCABLE_UPDATE_*`, `IMPECCABLE_STALENESS_CACHE`, `IMPECCABLE_CATALOG_DIR`,
+`IMPECCABLE_STALENESS_CACHE`, `IMPECCABLE_CATALOG_DIR`,
 `IMPECCABLE_API_URL`, `IMPECCABLE_IMAGE_GEN_FAKE`, ...), read unchanged.
 
 The launcher (`launcher/impeccable`) does not export these yet; a launcher that
@@ -111,14 +113,9 @@ re-runs the same argv on the Pro build with `IMPECCABLE_PRO_CHILD=1`. No
 dispatch for a Pro child, an explicit `IMPECCABLE_BIN`, `IMPECCABLE_PRO=off`,
 or any other verb. A machine that never signed in sees nothing new.
 
-**Refresh** (at `login`, and in a detached hidden `pro-refresh` when a lease
-has under two days left or is missing; at most every ten minutes, hourly
-after "not entitled"). One refresh runs at a time per account: it holds an
-exclusive OS lock on `pro/<engine>-<target>/refresh.lock`, and a scan claims the attempt under
-that lock before it starts one, so of many scans that find a refresh due at
-once, one starts it (a scan that cannot record the attempt starts none). The
-refresh at `login` waits up to a minute for one already running; a
-background one gives way after two seconds.
+**Refresh** is explicit (`pro-refresh`). Neither login nor scans launch
+downloads. A refresh takes the exclusive OS lock on
+`pro/<engine>-<target>/refresh.lock`. Cached engines still require a valid lease.
 
 The network steps run **without the sign-in lock**, so a slow or stalled
 service never holds up `login` or `logout` (token rotation still takes it

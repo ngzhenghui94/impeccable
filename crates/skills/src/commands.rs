@@ -6,7 +6,7 @@
 use impeccable_common::Io;
 use serde_json::Value;
 
-use crate::bundle::{self, download};
+use crate::bundle;
 use crate::engine_binary::install_engine_binaries;
 use crate::hook_manifest::{self, copy_provider_hooks, hook_installed_for_provider, hook_installed_for_provider_at_scope, HOOK_EXPLAINER};
 use crate::prompt::{CheckboxOption, Prompt, RadioOption};
@@ -90,16 +90,8 @@ fn hook_paths_line(sys: &Sys, dests: &[String]) -> String {
 
 /// JS: showHelp()
 fn show_help(io: &mut Io) -> R<()> {
-    let commands: Vec<Value> = match download(&format!("{API_BASE}/api/commands"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    {
-        Some(Value::Array(a)) => a,
-        _ => {
-            err(io, "Could not fetch command list from impeccable.style. Check your network connection.");
-            return Err(Flow::Exit(1));
-        }
-    };
+    let commands: std::collections::BTreeMap<&str, Value> =
+        serde_json::from_str(impeccable_context::pin::COMMAND_METADATA_JSON).expect("bundled command metadata");
     let pad = |s: &str, n: usize| -> String {
         let len = utf16_len(s);
         format!("{s}{}", " ".repeat(n.saturating_sub(len)))
@@ -112,31 +104,17 @@ fn show_help(io: &mut Io) -> R<()> {
     out(io, &format!("  {} Description", pad("Command", 22)));
     out(io, &format!("  {} {}", "-".repeat(22), "-".repeat(52)));
 
-    let mut sorted: Vec<(String, String)> = commands
-        .iter()
-        .map(|c| {
-            let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            let desc = c.get("description").and_then(Value::as_str).unwrap_or("").to_string();
-            (id, desc)
-        })
-        .collect();
-    sorted.sort_by(|a, b| locale_compare(&a.0, &b.0));
-    for (id, description) in &sorted {
+    for (id, command) in &commands {
+        let description = command["description"].as_str().unwrap_or_default();
         let desc = if utf16_len(description) > 72 {
             format!("{}...", utf16_prefix(description, 69))
         } else {
-            description.clone()
+            description.to_string()
         };
         out(io, &format!("  {} {desc}", pad(&format!("/{id}"), 22)));
     }
     out(io, &format!("\n  {} commands available. Run /<command> in your AI harness.\n", commands.len()));
     Ok(())
-}
-
-/// `a.localeCompare(b)` for the ASCII command ids: case-insensitive first,
-/// then code point order as the tiebreak.
-fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
 }
 
 // ─── check ───────────────────────────────────────────────────────────────────

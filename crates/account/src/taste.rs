@@ -12,25 +12,6 @@ fn opted_out(io: &Io) -> bool {
     taste::disabled(&io.env)
 }
 
-/// Credential-free gate, called only from ordinary router entrypoints.
-pub fn wanted(io: &Io) -> bool {
-    wanted_for(io, None)
-}
-
-pub fn wanted_for(io: &Io, focus: Option<&str>) -> bool {
-    // No detached work in CI; an explicit `taste-refresh` still runs there.
-    if opted_out(io) || io.env.get("CI").is_some_and(|v| !v.is_empty()) { return false; }
-    let Ok(account) = Account::from_env(&io.env) else { return false; };
-    if !Store::new(&account).state().is_some_and(|s| s.signed_in && s.taste) {
-        return false;
-    }
-    taste::read(&account.home.join(taste::cache_name(focus))).is_none_or(|v| {
-        v["repository"].as_str() != crate::repo::github_repository(&io.cwd.to_string_lossy()).as_deref()
-            || v["issuer"] != account.issuer
-            || v["fetchedAt"].as_u64().is_none_or(|t| t > now() || now().saturating_sub(t) > 60)
-    })
-}
-
 fn cache(body: &Value, issuer: &str, etag: Option<String>) -> Option<Value> {
     let state = body["state"].as_str()?;
     if body["version"] != 1 || !matches!(state, "ready" | "empty" | "paused" | "plan")
@@ -88,7 +69,7 @@ fn held(before: &State, now: Option<&State>) -> Held {
     }
 }
 
-/// Hidden detached worker: silent and best effort, including argument errors.
+/// Explicit `taste-refresh`: silent and best effort, including argument errors.
 pub fn run_refresh(args: &[String], io: &mut Io) -> i32 {
     let focus = match args {
         [] => None,
@@ -101,7 +82,7 @@ pub fn run_refresh(args: &[String], io: &mut Io) -> i32 {
 
 const LOGIN: &str = "Run impeccable login to sign in with taste access.";
 
-/// Foreground reads and the detached worker share validators, fallback and locks.
+/// `taste` and `taste-refresh` share validators, fallback and locks.
 fn refresh(focus: Option<&str>, io: &Io) -> Result<Value, String> {
     let repository = crate::repo::github_repository(&io.cwd.to_string_lossy());
     let account = Account::from_env(&io.env)?;

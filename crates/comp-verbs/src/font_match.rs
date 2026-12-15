@@ -551,12 +551,14 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
     let text = arg(argv, "text").or(region_text).unwrap_or("The manuals stop. The forum keeps going.").to_string();
     let default_transform = if fp.all_caps { "uppercase" } else { "none" };
     let transform = arg_or(argv, "transform", default_transform).to_string();
-    let results = renderer.render_candidates(&sel.candidates, &text, fp.cap_height_px, &transform);
+    // The browser renderer loads Google Fonts. Local ranking uses the bundled fingerprints.
+    let online = impeccable_common::online(&io.env);
+    let results = if online { renderer.render_candidates(&sel.candidates, &text, fp.cap_height_px, &transform) } else { None };
     let Some(results) = results else {
-        // No browser: the catalog fingerprint order is the ranking.
+        let reason = if online { "no browser available" } else { "remote fonts disabled" };
         if let (Some(_), Some(best)) = (index.as_ref(), sel.catalog.first()) {
             let font_size_px = round(fp.cap_height_px / 0.70) as i64;
-            io.out("RANK unavailable: no browser (playwright or puppeteer) resolvable from this project or the impeccable CLI; the CATALOG order stands as the ranking.\n");
+            io.out(&format!("RANK unavailable: {reason}; the CATALOG order stands as the ranking.\n"));
             io.out(&format!(
                 "USE font-family: '{}'; font-weight: {}; font-size: {font_size_px}px;{} NOTE font-size is estimated (cap {}px / 0.70); render one headline word at that size, compare its cap height to the comp crop, and correct the size before building on it.\n",
                 best.family,
@@ -580,7 +582,7 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
             write_spec(io, &spec_path, spec_val);
             return 0;
         }
-        io.out("RANK unavailable: no browser (playwright or puppeteer) resolvable from this project or the impeccable CLI, and no catalog index. Choose by the MEASURE line: match the width class first, then the weight class; render one headline word against the comp before building on it.\n");
+        io.out(&format!("RANK unavailable: {reason}, and no catalog index. Choose by the MEASURE line: match the width class first, then the weight class; render one headline word against the comp before building on it.\n"));
         return 0;
     };
     // Rank rendered rows.

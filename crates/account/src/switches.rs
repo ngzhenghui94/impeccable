@@ -1,5 +1,5 @@
-//! The repo settings page's switches (REN-2056), read for the CLI's detached sync
-//! worker, which writes them into this machine's rule files. Ids and on/off only: the lines the switches stand for are
+//! The repo settings page's switches (REN-2056), read by `switches-refresh`
+//! to write this machine's rule files. Ids and on/off only: the lines the switches stand for are
 //! compiled into the engine, so nothing here can put words into a rule file.
 use crate::config::Account;
 use crate::session::Session;

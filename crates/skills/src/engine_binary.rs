@@ -143,8 +143,8 @@ pub fn ensure_executable_scripts(skill_dir: &str) {
 
 /// Make sure the engine every skill dir in `skill_dirs` pins is in the user
 /// cache. Prints one line per binary installed; download failures are
-/// reported on stderr and do not fail the install (the launcher fetches the
-/// binary on first run as a fallback). Also repairs the executable bit on the
+/// reported on stderr and do not fail the install.
+/// Also repairs the executable bit on the
 /// launcher and any binaries already present in those dirs.
 pub fn install_engine_binaries(sys: &Sys, io: &mut Io, skill_dirs: &[String]) {
     for skill_dir in skill_dirs {
@@ -176,7 +176,7 @@ pub fn install_engine_binaries(sys: &Sys, io: &mut Io, skill_dirs: &[String]) {
         let manifest = jsp::join(&[skill_dir, "scripts", "engine-checksums.txt"]);
         let Some(expected) = util::read_text(&manifest).ok().and_then(|text| manifest_digest(&text, &version, &asset)) else {
             io.err(&format!(
-                "Could not download the impeccable engine v{version} for {os}-{arch}: no checksum for engine {version} ({asset}) in {manifest}; refusing the unverified download. The launcher fetches it on first run.\n"
+                "Could not download the impeccable engine v{version} for {os}-{arch}: no checksum for engine {version} ({asset}) in {manifest}; refusing the unverified download. Install a local engine or set IMPECCABLE_BIN.\n"
             ));
             continue;
         };
@@ -192,7 +192,7 @@ pub fn install_engine_binaries(sys: &Sys, io: &mut Io, skill_dirs: &[String]) {
             Ok(bytes) => bytes,
             Err(e) => {
                 io.err(&format!(
-                    "Could not download the impeccable engine v{version} for {os}-{arch} ({url}): {e}. The launcher fetches it on first run.\n"
+                    "Could not download the impeccable engine v{version} for {os}-{arch} ({url}): {e}. Install a local engine or set IMPECCABLE_BIN.\n"
                 ));
                 continue;
             }

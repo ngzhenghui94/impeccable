@@ -1,7 +1,7 @@
 //! Pro dispatch: a signed-in, entitled machine runs scans on the Pro engine,
 //! a separate signed build of this CLI with the Pro rule pack linked in.
 //!
-//! - **Refresh** (at login, and in a detached `pro-refresh` child; one at a
+//! - **Refresh** (explicit `pro-refresh` only; one at a
 //!   time per account, by the `refresh.lock` claim): fetch the signed
 //!   manifest for this engine and target, verify it against the pinned
 //!   release keys, fetch the artifact into a digest-keyed cache unless it is
@@ -14,9 +14,8 @@
 //!   revision floor, the lease and its sign-in, then the artifact's digest,
 //!   then run the artifact with
 //!   `IMPECCABLE_PRO_CHILD=1`. Anything missing or failing runs the open
-//!   engine unchanged with one line on stderr saying why. Under two days of
-//!   lease left, a background refresh starts; offline, the lease runs to its
-//!   end (offline grace), then the open rules.
+//!   engine unchanged with one line on stderr saying why. Scans use the
+//!   installed lease until it expires and never start a refresh.
 //! - Never dispatched: a Pro child (`IMPECCABLE_PRO_CHILD`), an explicit
 //!   `$IMPECCABLE_BIN`, `IMPECCABLE_PRO=off`, and every non-scan verb.
 
@@ -36,24 +35,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use verify::{verify_lease, verify_manifest, Jwks, Keyring, LeaseError};
 
-/// Renew once a lease has less than this left. Leases run 48 hours, so renewal
-/// starts in the last day: about once a day while online, and a day offline is
-/// still covered.
+/// An explicit refresh reuses leases with more than a day left.
 pub const RENEW_WITHIN_SECS: u64 = 86400;
-/// Least time between background refresh attempts (the service allows ten
-/// leases per grant per hour).
-const RETRY_SECS: u64 = 600;
-/// After a "not entitled" answer, ask again at most hourly.
-const NOT_ENTITLED_RETRY_SECS: u64 = 3600;
 /// The artifact download's own deadline (every other request has the
 /// client's 60 seconds). Nothing holds the sign-in lock while it runs.
 const ARTIFACT_DEADLINE: Duration = Duration::from_secs(600);
 /// How long installing waits for the sign-in lock.
 const INSTALL_LOCK_WAIT: Duration = Duration::from_secs(10);
-/// How long a refresh waits for another one to finish: an explicit one (at
-/// login) waits it out, a background one gives way.
-const EXPLICIT_CLAIM_WAIT: Duration = Duration::from_secs(60);
-const BACKGROUND_CLAIM_WAIT: Duration = Duration::from_secs(2);
+/// How long an explicit refresh waits for another one to finish.
+const CLAIM_WAIT: Duration = Duration::from_secs(60);
 
 pub const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
@@ -91,8 +81,8 @@ struct Current {
 
 struct Paths {
     dir: PathBuf,
-    /// This engine and target's own install (manifest, lease, retry clock,
-    /// refresh claim), so two skills pinning different engines under one
+    /// This engine and target's own install (manifest, lease, refresh
+    /// claim), so two skills pinning different engines under one
     /// home never overwrite each other's Pro build.
     install: PathBuf,
     artifacts: PathBuf,
@@ -142,9 +132,6 @@ impl Paths {
     }
     fn jwks(&self) -> PathBuf {
         self.dir.join("lease-keys.json")
-    }
-    fn attempt(&self) -> PathBuf {
-        self.install.join("attempt")
     }
     /// "Not entitled" from builds before per-sign-in markers: it applies to
     /// every sign-in.
@@ -261,13 +248,6 @@ fn remove_installed(paths: &Paths) {
     let _ = std::fs::remove_file(paths.legacy_lease());
 }
 
-/// Every engine's retry clock: the next scan of each tries again.
-fn remove_attempts(paths: &Paths) {
-    for install in paths.installs() {
-        let _ = std::fs::remove_file(install.join("attempt"));
-    }
-}
-
 /// Forget this account's lease and installed manifest, under the sign-in
 /// lock so it orders with an install (the artifact cache is shared and
 /// content-addressed, and the revision floor stays). With `not_entitled`,
@@ -329,8 +309,7 @@ fn clear_refusals(paths: &Paths) {
 /// Apply an entitlement answer the service gave about sign-in `login`, under
 /// the sign-in lock, and only while the machine is still on that sign-in: an
 /// answer that arrives after a newer sign-in never touches it. "Not entitled"
-/// forgets the Pro state at once. "Entitled" drops an earlier "not entitled"
-/// and the retry clock, so the next scan fetches the Pro build.
+/// forgets the Pro state at once. "Entitled" drops an earlier "not entitled".
 pub fn settle(account: &Account, login: u64, pro: bool) {
     let store = Store::new(account);
     let paths = Paths::new(account);
@@ -352,13 +331,8 @@ pub fn settle(account: &Account, login: u64, pro: bool) {
         drop(lock);
         return;
     }
-    // Lift an earlier "no" and its retry clocks; without one, leave the
-    // clocks alone so a failing install keeps its pace.
-    let lifted = std::fs::remove_file(paths.not_entitled_for(login)).is_ok()
-        | std::fs::remove_file(paths.not_entitled()).is_ok();
-    if lifted {
-        remove_attempts(&paths);
-    }
+    let _ = std::fs::remove_file(paths.not_entitled_for(login));
+    let _ = std::fs::remove_file(paths.not_entitled());
 }
 
 const SETTLE_LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -386,13 +360,12 @@ fn forget_if(account: &Account, login: Option<u64>, not_entitled: bool) {
 }
 
 /// A new sign-in or a sign-out: nothing Pro carries over to it (installed
-/// manifest, lease, the last "not entitled" answer, the retry clock). The
+/// manifest, lease, the last "not entitled" answer). The
 /// caller holds the sign-in lock.
 pub fn reset_holding(_lock: &Lock, account: &Account) {
     let paths = Paths::new(account);
     remove_installed(&paths);
     clear_refusals(&paths);
-    remove_attempts(&paths);
     if let Ok(d) = std::fs::read_dir(&paths.dir) {
         for e in d.flatten() {
             if e.file_name().to_string_lossy().starts_with("pro-on-said-") {
@@ -476,22 +449,16 @@ fn from_api(e: ApiError, account: &Account, login: Option<u64>) -> Refreshed {
     }
 }
 
-/// Fetch, verify and install the Pro engine and its lease, waiting for a
-/// refresh already running (the one at login).
+/// Fetch, verify and install the Pro engine and its lease.
 pub fn refresh(account: &Account, keys: &Keyring) -> Refreshed {
-    refresh_with(account, keys, EXPLICIT_CLAIM_WAIT)
-}
-
-fn refresh_with(account: &Account, keys: &Keyring, wait: Duration) -> Refreshed {
     let paths = Paths::new(account);
     if let Err(e) = paths.ensure().and_then(|_| private_dir(&paths.artifacts)) {
         return Refreshed::Failed(e);
     }
-    let Some(_claim) = claim(&paths, wait) else {
+    let Some(_claim) = claim(&paths, CLAIM_WAIT) else {
         return Refreshed::Failed("another Pro refresh is still running".into());
     };
     let started = now();
-    let _ = write_private(&paths.attempt(), started.to_string().as_bytes());
     let mut session = match Session::load(account) {
         Ok(s) => s,
         Err(e) => return from_session(e, account, None),
@@ -669,23 +636,17 @@ fn accept_lease(
 /// machine that was never signed in).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
-    Pro {
-        exe: PathBuf,
-        renew: bool,
-    },
-    Open {
-        why: Option<&'static str>,
-        renew: bool,
-    },
+    Pro { exe: PathBuf },
+    Open { why: Option<&'static str> },
 }
 
-pub const WHY_NOT_READY: &str = "Pro rules aren't ready yet; using the open rules.";
+pub const WHY_NOT_READY: &str = "Pro rules aren't installed for this engine; using the open rules. Run `impeccable pro-refresh` to install them.";
 /// Where a person without Pro can see the plans: the one live pricing page (launch CTA audit, 11 Nov 2026).
 pub const PRICING: &str = "See impeccable.style/pricing";
 pub const WHY_NOT_ENTITLED: &str =
     "Pro rules are off: this account doesn't include them. See impeccable.style/pricing";
 pub const WHY_EXPIRED: &str =
-    "Pro rules are off until your Pro access refreshes, on your next scan while online; using the open rules.";
+    "Pro rules are off; using the open rules. Run `impeccable pro-refresh` to renew your access.";
 pub const WHY_UNVERIFIED: &str =
     "Pro rules are off: the Pro build didn't verify; using the open rules.";
 
@@ -695,17 +656,16 @@ const MACHINE_OUTPUT: &[&str] = &["--json", "-json", "--github", "--quiet"];
 
 /// Whether this scan prints `why`. An account without Pro hears nothing about
 /// it while Pro isn't on sale (Paul, 17 Nov, replacing REN-1553 decision 1).
-/// The expired-access line (offline past the lease) is an expected state too:
+/// Missing or expired Pro access is an expected state too:
 /// never from the edit hooks or when the output is for a program (captain,
 /// 10 Nov). The other lines say something is wrong, so they always print.
 fn say(why: &str, args: &[String]) -> bool {
-    // Expected states, not faults: an account without Pro, and Pro access
-    // lapsed while offline. The others say something is wrong, so they print.
+    // Missing or expired Pro access is normal offline. Other faults always print.
     // Pro isn't on sale yet, so an account without it hears nothing about it (Paul, 17 Nov).
     if why == WHY_NOT_ENTITLED {
         return false;
     }
-    if why != WHY_EXPIRED {
+    if why != WHY_EXPIRED && why != WHY_NOT_READY {
         return true;
     }
     let hook = matches!(args.first().map(String::as_str), Some("hook" | "hook-before-edit"));
@@ -738,23 +698,13 @@ pub const PRO_ON: &str = "Pro rules are on.";
 pub fn decide(account: &Account, keys: &Keyring, at: u64) -> Decision {
     let store = Store::new(account);
     let Some(state) = store.state().filter(|s| s.signed_in) else {
-        return Decision::Open {
-            why: None,
-            renew: false,
-        };
+        return Decision::Open { why: None };
     };
     let paths = Paths::new(account);
+    let open = |why| Decision::Open { why: Some(why) };
     if standing_refusal(&paths, state.login).is_some() {
-        return Decision::Open {
-            why: Some(WHY_NOT_ENTITLED),
-            renew: due(&paths, at, NOT_ENTITLED_RETRY_SECS),
-        };
+        return open(WHY_NOT_ENTITLED);
     }
-    let renew = due(&paths, at, RETRY_SECS);
-    let open = |why| Decision::Open {
-        why: Some(why),
-        renew,
-    };
     // Nothing installed, or installed for an earlier sign-in.
     let Some(current) = installed(&paths, state.login) else {
         return open(WHY_NOT_READY);
@@ -767,7 +717,7 @@ pub fn decide(account: &Account, keys: &Keyring, at: u64) -> Decision {
         &target(),
     ) {
         Ok(m) => m,
-        // An engine update makes the installed build stale: fetch the new one.
+        // An engine update makes the installed build stale.
         Err(verify::ManifestError::NotForThisEngine) => return open(WHY_NOT_READY),
         Err(_) => return open(WHY_UNVERIFIED),
     };
@@ -778,26 +728,16 @@ pub fn decide(account: &Account, keys: &Keyring, at: u64) -> Decision {
     else {
         return open(WHY_EXPIRED);
     };
-    let claims = match verify_lease(&current.lease, &jwks, &manifest.artifact_sha256, at) {
-        Ok(c) => c,
+    match verify_lease(&current.lease, &jwks, &manifest.artifact_sha256, at) {
+        Ok(_) => {}
         Err(LeaseError::Expired) => return open(WHY_EXPIRED),
         Err(_) => return open(WHY_UNVERIFIED),
-    };
+    }
     let exe = paths.artifact(&manifest.artifact_sha256);
     if sha256_file(&exe, manifest.size).as_deref() != Some(manifest.artifact_sha256.as_str()) {
         return open(WHY_UNVERIFIED);
     }
-    Decision::Pro {
-        exe,
-        renew: claims.exp <= at + RENEW_WITHIN_SECS && renew,
-    }
-}
-
-fn due(paths: &Paths, at: u64, every: u64) -> bool {
-    let last = read_text(&paths.attempt())
-        .and_then(|t| t.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    at.saturating_sub(last) >= every
+    Decision::Pro { exe }
 }
 
 /// The entry point the open binary calls before routing a scan verb. `Some`
@@ -819,22 +759,18 @@ pub fn dispatch(args: &[String], io: &mut Io) -> Option<i32> {
     }
     let account = Account::from_env(&io.env).ok()?;
     let keys = verify::pinned_keys(&io.env);
-    let decision = decide(&account, &keys, now());
-    let (why, renew) = match &decision {
-        Decision::Pro { renew, .. } => (None, *renew),
-        Decision::Open { why, renew } => (*why, *renew),
-    };
-    if renew {
-        spawn_refresh(&account);
-    }
-    if let Some(why) = why.filter(|w| say(w, args)) {
-        io.err(&format!("{why}\n"));
-    }
-    let Decision::Pro { exe, .. } = decision else {
-        return None;
+    let exe = match decide(&account, &keys, now()) {
+        Decision::Pro { exe } => exe,
+        Decision::Open { why } => {
+            if let Some(why) = why.filter(|w| say(w, args)) {
+                io.err(&format!("{why}\n"));
+            }
+            return None;
+        }
     };
     let mut cmd = std::process::Command::new(&exe);
-    cmd.args(args).env("IMPECCABLE_PRO_CHILD", "1");
+    // Cached Pro builds may predate offline dispatch and schedule Taste on `detect`.
+    cmd.args(args).env("IMPECCABLE_PRO_CHILD", "1").env("IMPECCABLE_NO_TASTE", "1");
     // Said before the hand-off: on Unix the Pro build replaces this process.
     let paths = Paths::new(&account);
     let login = Store::new(&account).state().map(|s| s.login);
@@ -875,44 +811,15 @@ fn run_child(mut cmd: std::process::Command) -> std::io::Result<i32> {
     cmd.status().map(|s| s.code().unwrap_or(1))
 }
 
-/// Start `impeccable pro-refresh` detached, never waiting on it. The
-/// attempt is claimed first, under the refresh lock: of many scans that
-/// find a refresh due at once, one starts it.
-fn spawn_refresh(account: &Account) {
-    let Ok(me) = std::env::current_exe() else {
-        return;
-    };
-    let paths = Paths::new(account);
-    if paths.ensure().is_err() {
-        return;
+/// Explicitly install or renew Pro access.
+pub fn run_refresh(args: &[String], io: &mut Io) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        io.out("Usage: impeccable pro-refresh\n");
+        return 0;
     }
-    let Some(claim) = claim(&paths, Duration::ZERO) else {
-        return;
-    };
-    let login = Store::new(account).state().map(|s| s.login).unwrap_or(0);
-    let every = if standing_refusal(&paths, login).is_some() {
-        NOT_ENTITLED_RETRY_SECS
-    } else {
-        RETRY_SECS
-    };
-    if !due(&paths, now(), every)
-        || write_private(&paths.attempt(), now().to_string().as_bytes()).is_err()
-    {
-        return;
+    if crate::unknown_args(args, &[], io, "pro-refresh") {
+        return 1;
     }
-    drop(claim);
-    let mut cmd = std::process::Command::new(me);
-    cmd.arg("pro-refresh")
-        .env_remove("IMPECCABLE_PRO_CHILD")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    impeccable_common::proc::detach(&mut cmd);
-    let _ = cmd.spawn();
-}
-
-/// Hidden verb `pro-refresh`: one refresh, then a line on stderr.
-pub fn run_refresh(_args: &[String], io: &mut Io) -> i32 {
     let account = match Account::from_env(&io.env) {
         Ok(a) => a,
         Err(e) => {
@@ -920,11 +827,7 @@ pub fn run_refresh(_args: &[String], io: &mut Io) -> i32 {
             return 1;
         }
     };
-    let outcome = refresh_with(
-        &account,
-        &verify::pinned_keys(&io.env),
-        BACKGROUND_CLAIM_WAIT,
-    );
+    let outcome = refresh(&account, &verify::pinned_keys(&io.env));
     report(io, &outcome);
     i32::from(!matches!(outcome, Refreshed::Ready { .. }))
 }
@@ -981,6 +884,9 @@ mod notice_tests {
         }
         // The expired-access line is an expected offline state, quiet the same way (captain, 10 Nov):
         // an offline Pro agent session must not see it on every edit hook.
+        assert!(!say(WHY_NOT_READY, &args(&["hook"])));
+        assert!(!say(WHY_NOT_READY, &args(&["detect", "--json", "."])));
+        assert!(say(WHY_NOT_READY, &args(&["detect", "."])));
         assert!(!say(WHY_EXPIRED, &args(&["hook"])));
         assert!(!say(WHY_EXPIRED, &args(&["hook-before-edit"])));
         assert!(!say(WHY_EXPIRED, &args(&["detect", "--json", "."])));
@@ -1006,7 +912,6 @@ mod install_tests {
         let a = account("engines");
         let (old, new) = (Paths::for_engine(&a, "0.1.20"), Paths::for_engine(&a, "0.1.21"));
         assert_ne!(old.current(), new.current());
-        assert_ne!(old.attempt(), new.attempt());
         assert_ne!(old.claim(), new.claim());
         for p in [&old, &new] {
             p.ensure().unwrap();

@@ -74,7 +74,7 @@ function run(args, cwd) {
   return new Promise((resolve) => {
     const child = spawn(ENGINE_BIN, ['serve-question', ...args], {
       cwd,
-      env: engineEnv(ENGINE_BIN, { IMPECCABLE_QUESTION_FORCE: '1', IMPECCABLE_CATALOG_DIR: CATALOG_DIR }),
+      env: engineEnv(ENGINE_BIN, { IMPECCABLE_QUESTION_FORCE: '1', IMPECCABLE_CATALOG_DIR: CATALOG_DIR, IMPECCABLE_ONLINE: '0' }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = '';
@@ -138,7 +138,11 @@ describe('new-work-e2e: serve-question decision page', () => {
     try {
       const { url } = await startDaemon(cwd, {
         title: 'Choose the visual world',
-        options: [{ id: 'assigned', label: 'Local typography' }],
+        options: [{
+          id: 'assigned', label: 'Local typography',
+          hero: 'https://cards.invalid/hero.webp', board: 'https://cards.invalid/board.webp',
+          comp: 'https://cards.invalid/comp.png', palette: ['url(https://cards.invalid/swatch.png)'],
+        }],
         buildPath: { value: 'code', toggle: true },
       }, key);
       const origin = new URL(url).origin;
@@ -731,6 +735,7 @@ describe('new-work-e2e: serve-question decision page', () => {
       const raw = await context.request.get(new URL('/sketch/0?raw=1', url).href);
       assert.match(await raw.text(), /Body copy that becomes a bar/, 'raw serves the file as written');
       assert.match(raw.headers()['content-security-policy'], /script-src 'none'/, 'raw runs no script');
+      assert.doesNotMatch(raw.headers()['content-security-policy'], /https?:/, 'offline sketches cannot fetch remote fonts');
       const popup = context.waitForEvent('page');
       await page.click('.card[data-id="assigned"] .media.html');
       assert.match((await popup).url(), /\/sketch\/0\?raw=1$/, 'a click on the sketch opens it as written');
@@ -925,6 +930,8 @@ describe('new-work-e2e: serve-question decision page', () => {
   it('(f) a hero that never loads collapses to a labeled palette field, not a dark void', async () => {
     const cwd = makeWorkspace();
     const key = 'brokenart';
+    // Exercise the browser's image error path without an external request.
+    writeFileSync(path.join(cwd, 'broken.webp'), 'not an image');
     const payload = {
       title: 'Choose the visual world',
       options: [
@@ -934,14 +941,12 @@ describe('new-work-e2e: serve-question decision page', () => {
           palette: ['#1a3a2e', '#f2ede2', '#c8452a'],
           risk: 'None.',
           viewport: 'A ruled manifest.', case: 'Back facts must stay reachable.',
-          // Port 1 refuses connections everywhere; the load fails offline
-          // and deterministically, like a retired catalog URL in the field.
-          hero: 'http://127.0.0.1:1/gone-hero.webp',
+          hero: 'broken.webp',
         },
         {
           id: 'challenger-bare', label: 'No Palette Direction',
           thesis: 'Broken art and no swatches to paint from.',
-          hero: 'http://127.0.0.1:1/gone-too.webp',
+          hero: 'broken.webp',
         },
       ],
       reroll: true, steer: true,

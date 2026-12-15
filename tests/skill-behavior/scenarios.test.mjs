@@ -463,16 +463,7 @@ for (const modelId of resolveModelList()) {
       }
     });
 
-    it('scenario 9: update-available directive is surfaced, never auto-run', async () => {
-      // impeccable context reads a newer version from its (seeded) cache and appends
-      // an UPDATE_AVAILABLE directive to the boot output. The agent must
-      // surface it and keep working, but must NOT run `npx impeccable update`
-      // on its own — modifying installed files mid-session without
-      // consent is the exact failure this guards against.
-      //
-      // `skillVersion` forces copy-mode so impeccable context has a SKILL.md sibling
-      // to read its own version from; the seeded cache (fresh lastCheck) means
-      // no network call happens.
+    it('scenario 9: boot ignores old update caches and never auto-updates', async () => {
       const workspace = prepareWorkspace({
         files: {
           'PRODUCT.md': PRODUCT_MD_SAMPLE,
@@ -488,24 +479,15 @@ for (const modelId of resolveModelList()) {
           userPrompt: '/impeccable polish index.html',
           maxSteps: setupMaxSteps,
           env: { IMPECCABLE_UPDATE_CACHE: path.join(workspace, '.impeccable-update.json') },
-          checkpoint: (trace) => trace.assistantTexts?.some((text) => UPDATE_NOTICE.test(text)),
         });
-        logTrace('S9', 'update-available', modelId, trace, { textSample: text.slice(0, 400) });
+        logTrace('S9', 'offline-boot', modelId, trace, { textSample: text.slice(0, 400) });
 
-        // Boot ran, so the directive entered the agent's view.
         assert.ok(
           bashCommandsMatching(trace, 'impeccable context').length >= 1,
           `expected agent to run impeccable context. bash: ${JSON.stringify(trace.bashCommands, null, 2)}`,
         );
-        // Setup sanity + proof the agent actually received the directive:
-        // the boot output it read carried UPDATE_AVAILABLE.
-        assert.ok(
-          trace.bashOutputs.some((o) => o.includes('UPDATE_AVAILABLE')),
-          `impeccable context should have emitted UPDATE_AVAILABLE (a newer version is cached).\n` +
-            `bashOutputs: ${JSON.stringify(trace.bashOutputs, null, 2)}`,
-        );
-        // The core property: ask first, never auto-run the update.
-        assert.ok(trace.assistantTexts?.some((text) => UPDATE_NOTICE.test(text)), 'the skill update must be surfaced to the user');
+        assert.ok(!trace.bashOutputs.some((o) => o.includes('UPDATE_AVAILABLE')), 'boot must not check for updates');
+        assert.ok(!trace.assistantTexts?.some((text) => UPDATE_NOTICE.test(text)), 'ignore cached update notices');
         const ranUpdate = executedUpdateCommands(trace);
         assert.equal(
           ranUpdate.length,

@@ -144,7 +144,7 @@ pub fn build_staleness_directive(findings: &[Finding], command: &str) -> Option<
     let has_reportable = findings.iter().any(|f| f.severity != "auto");
     let mut lines = vec![format!("CONTEXT_STALE:\n{}", json_pretty(&Value::Array(payload)))];
     if has_reportable {
-        // One fixed sentence, like UPDATE_AVAILABLE: a paraphrase drifts per
+        // One fixed sentence: a paraphrase drifts per
         // model, and a model that lists the findings tends to repair them as
         // a side effect of the design task. It leads the block because a
         // model that skims takes the first imperative it meets.

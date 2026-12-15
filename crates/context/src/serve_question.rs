@@ -6,7 +6,7 @@
 use crate::jsp;
 use crate::question_page::PAGE;
 use crate::util::{exists, is_dir, iso_now, json_compact, json_pretty, mtime_ms, now_ms, safe_read, utf16_len, Env};
-use impeccable_common::Io;
+use impeccable_common::{online, Io};
 use serde_json::{json, Map, Value};
 use impeccable_common::http::{Response, SerialServer};
 use std::sync::{Arc, Mutex};
@@ -192,12 +192,50 @@ fn is_open_rounds_decision_comp(cwd: &str, path: &str) -> bool {
     state.get("phase").and_then(Value::as_str) == Some("comps") && same_path(&jsp::resolve(cwd, &[chosen]), &jsp::resolve(cwd, &[path]))
 }
 
+/// Strip non-file references before checking comp slots, rendering, or handing
+/// the choice back to the agent. Network shares are not local files either.
+fn keep_local_refs(card: &mut Value) -> bool {
+    let Some(fields) = card.as_object_mut() else { return false };
+    let before = fields.len();
+    for key in ["hero", "board", "comp", "sketch", "html"] {
+        let Some(value) = fields.get(key).filter(|v| !v.is_null()) else { continue };
+        let local = value.as_str().is_some_and(|s| {
+            let path = s.trim();
+            if matches!(path.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]) {
+                return false;
+            }
+            // A drive letter is not a URL scheme.
+            match path.split_once(':') {
+                None => true,
+                Some((prefix, rest)) => prefix.contains(['/', '\\']) || (prefix.len() == 1 && rest.starts_with(['/', '\\'])),
+            }
+        });
+        if !local {
+            fields.remove(key);
+        }
+    }
+    fields.len() != before
+}
+
 fn print_answer(io: &mut Io, cwd: &str, raw: &str, served: &[String]) {
-    io.out(&format!("ANSWER: {}\n", raw));
-    let Ok(a) = serde_json::from_str::<Value>(raw) else { return };
+    let Ok(mut a) = serde_json::from_str::<Value>(raw) else {
+        io.out(&format!("ANSWER: {}\n", raw));
+        return;
+    };
+    // --wait may be collecting a hand served online or by an older daemon.
+    let allow_remote = online(&io.env);
+    if !allow_remote && keep_local_refs(&mut a) {
+        io.out(&format!("ANSWER: {}\n", json_compact(&a)));
+    } else {
+        io.out(&format!("ANSWER: {}\n", raw));
+    }
     let truthy = |k: &str| a.get(k).map(crate::staleness::js_truthy).unwrap_or(false);
     if truthy("hero") || truthy("board") {
-        io.out("CHOSEN CARD: open the chosen world's board and hero images now, before any code. When your harness only reads files, or runs sandboxed, download them INTO the workspace and open the relative path; a sandboxed viewer rejects absolute paths outside it. They set the craft bar the build must reach.\n");
+        if allow_remote {
+            io.out("CHOSEN CARD: open the chosen world's board and hero images now, before any code. When your harness only reads files, or runs sandboxed, download them INTO the workspace and open the relative path; a sandboxed viewer rejects absolute paths outside it. They set the craft bar the build must reach.\n");
+        } else {
+            io.out("CHOSEN CARD: open the listed local reference images before coding. They set the craft bar the build must reach.\n");
+        }
     }
     let comp = a.get("comp").map(js_str).unwrap_or_default();
     if truthy("comp") && (is_comp_round_comp(&comp) || is_comp_rounds_option_one(cwd, &comp, served)) {
@@ -536,12 +574,11 @@ fn surface_roll_pending(roll: Option<&str>) -> bool {
 /// One dealt catalog world as the NEXT line names it. The record is a local
 /// file an API response fed, and the id becomes a file name, so an entry is
 /// kept only when its id is a plain slug (`[A-Za-z0-9._-]`, no leading dot)
-/// and both URLs are http(s) single tokens of sane length: nothing else can
-/// ride an engine-printed line or name a path.
+/// and each URL is an http(s) single token of sane length or empty (cache only).
 fn world_card(w: &Value) -> Option<Value> {
-    let text = |k: &str, max: usize| w.get(k).and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= max);
-    let id = text("id", 120).filter(|s| !s.starts_with('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))?;
-    let url = |k: &str| text(k, 500).filter(|s| crate::generate_image::is_url(s) && !s.chars().any(|c| c.is_whitespace() || c.is_control() || c == '|' || c == '`'));
+    let text = |k: &str, max: usize| w.get(k).and_then(Value::as_str).filter(|s| s.len() <= max);
+    let id = text("id", 120).filter(|s| !s.is_empty() && !s.starts_with('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))?;
+    let url = |k: &str| text(k, 500).filter(|s| s.is_empty() || (crate::generate_image::is_url(s) && !s.chars().any(|c| c.is_whitespace() || c.is_control() || c == '|' || c == '`')));
     Some(json!({ "id": id, "board": url("board")?, "hero": url("hero")? }))
 }
 
@@ -562,9 +599,7 @@ fn kept_world_card(cwd: &str, id: &str, kind: &str) -> Option<String> {
     WORLD_CARD_EXTS.iter().map(|ext| format!("{}/{}-{}.{}", WORLD_CARDS_DIR, id, kind, ext)).find(|rel| exists(&jsp::resolve(cwd, &[rel.as_str()])))
 }
 
-/// Whether the engine may request a card URL on its own. The URLs come from
-/// the roll record, a project file an API response fed, and `--start` fetches
-/// them unasked, so a crafted record must not turn it into a probe of
+/// Even online, a crafted roll record must not turn card downloads into a probe of
 /// loopback, link-local, or private services: a URL is fetched only when it
 /// sits under the configured card base (`IMPECCABLE_CARD_BASE`, else
 /// impeccable.style's), or is `https` to a named public-looking host (no IP
@@ -591,24 +626,26 @@ fn card_fetch_allowed(env: &Env, url: &str) -> bool {
     host.contains('.') && named && host.parse::<std::net::IpAddr>().is_err() && !private_name
 }
 
-/// Puts every dealt world's board and hero in the workspace and returns, per
-/// world, `(id, board, hero)` where each image is its workspace-relative path
-/// when the file is there and its URL when it could not be fetched. A file
-/// already there is kept, not fetched again. Downloads run in parallel, each
-/// under `WORLD_CARD_TIMEOUT`, and are best effort: a failure only leaves
-/// that image named by URL. A fetched file takes its extension from the
-/// image's own type, so a later `--ref` of the path sends the right one.
-/// `IMPECCABLE_IMAGE_GEN_FAKE` makes no request.
+/// Prefer workspace files. Only online may missing images be downloaded
+/// or named by URL. Fake image mode still skips all downloads.
 fn fetch_world_cards(env: &Env, cwd: &str, worlds: &[Value]) -> Vec<(String, String, String)> {
     let s = |w: &Value, k: &str| w.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-    let offline = env_set(env, "IMPECCABLE_IMAGE_GEN_FAKE");
+    if !online(env) {
+        return worlds.iter().filter_map(|w| {
+            let id = s(w, "id");
+            let board = kept_world_card(cwd, &id, "board");
+            let hero = kept_world_card(cwd, &id, "hero");
+            (board.is_some() || hero.is_some()).then(|| (id, board.unwrap_or_default(), hero.unwrap_or_default()))
+        }).collect();
+    }
+    let fake = env_set(env, "IMPECCABLE_IMAGE_GEN_FAKE");
     // (id, kind, url) per image, board then hero per world.
     let images: Vec<(String, &str, String)> = worlds.iter().flat_map(|w| ["board", "hero"].map(|kind| (s(w, "id"), kind, s(w, kind)))).collect();
     let fetch = |id: &str, kind: &str, url: &str| -> Option<String> {
         if let Some(kept) = kept_world_card(cwd, id, kind) {
             return Some(kept);
         }
-        if offline || !card_fetch_allowed(env, url) {
+        if fake || url.is_empty() || !card_fetch_allowed(env, url) {
             return None;
         }
         let (bytes, ty) = crate::generate_image::fetch_image(url, WORLD_CARD_TIMEOUT, 0).ok()?;
@@ -1032,7 +1069,18 @@ fn world_cards_clause(env: &Env, cwd: &str, cards: &[(String, String, String)]) 
     if cards.is_empty() {
         return String::new();
     }
-    let list: Vec<String> = cards.iter().map(|(id, board, hero)| format!("{} board {} hero {}", id, board, hero)).collect();
+    let list: Vec<String> = cards.iter().filter_map(|(id, board, hero)| match (board.is_empty(), hero.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some(format!("{id} hero {hero}")),
+        (false, true) => Some(format!("{id} board {board}")),
+        (false, false) => Some(format!("{id} board {board} hero {hero}")),
+    }).collect();
+    if list.is_empty() {
+        return String::new();
+    }
+    if cards.iter().any(|(_, board, hero)| board.is_empty() || hero.is_empty()) {
+        return format!(" For a comp based on a listed world, use only the listed images for that world as style references, never to copy layout or content. WORLD CARDS: {}", list.join(" | "));
+    }
     let unfetched = cards.iter().any(|(_, board, hero)| crate::generate_image::is_url(board) || crate::generate_image::is_url(hero));
     format!(
         " The catalog worlds dealt in this roll have card images, listed at the end of this line: when a card's direction builds on one of these worlds, attach that world's board and hero as reference images to that card's comp (the harness image tool's input images, or `{} --ref <board> --ref <hero>`{}), as style inspiration only, never to copy layout or content; a card for a direction you invented yourself has no card images and gets none. WORLD CARDS: {}",
@@ -1110,15 +1158,22 @@ fn js_str(v: &Value) -> String {
     }
 }
 
-fn schema_json() -> Value {
+fn schema_json(allow_remote: bool) -> Value {
+    let card = |id: &str, kind: &str| {
+        if allow_remote {
+            format!("https://impeccable.style/worlds/cards/{id}{}.webp", if kind == "hero" { "-hero" } else { "" })
+        } else {
+            format!("{WORLD_CARDS_DIR}/{id}-{kind}.webp")
+        }
+    };
     json!({
       "title": "Choose the visual world",
       "question": "The roll assigned Fillmore Handbill. Keep it, take an alternate, or re-roll.",
       "options": [
-        { "id": "assigned", "label": "Fillmore Handbill", "kicker": "THE ROLL", "lineage": "1966-71 Fillmore psychedelic handbills", "thesis": "The gig poster that treats every release like a one-night stand.", "palette": ["#e8452c", "#f5d64c", "#1b2a52", "#f3ead8"], "materials": ["letterpress", "split-fountain ink"], "viewport": "A full-bleed dated bill with the product name in warped display type.", "risk": "Reads nostalgic when the type is set timidly.", "raised": [{ "from": "challenger-microfiche", "raise": "The bill now owns its whole viewport as one continuous printed sheet." }], "comp": ".impeccable/mocks/decision/assigned.webp", "hero": "https://impeccable.style/worlds/cards/posters-covers-sleeves-fillmore-handbill-hero.webp", "board": "https://impeccable.style/worlds/cards/posters-covers-sleeves-fillmore-handbill.webp" },
+        { "id": "assigned", "label": "Fillmore Handbill", "kicker": "THE ROLL", "lineage": "1966-71 Fillmore psychedelic handbills", "thesis": "The gig poster that treats every release like a one-night stand.", "palette": ["#e8452c", "#f5d64c", "#1b2a52", "#f3ead8"], "materials": ["letterpress", "split-fountain ink"], "viewport": "A full-bleed dated bill with the product name in warped display type.", "risk": "Reads nostalgic when the type is set timidly.", "raised": [{ "from": "challenger-microfiche", "raise": "The bill now owns its whole viewport as one continuous printed sheet." }], "comp": ".impeccable/mocks/decision/assigned.webp", "hero": card("posters-covers-sleeves-fillmore-handbill", "hero"), "board": card("posters-covers-sleeves-fillmore-handbill", "board") },
         { "id": "model-pick", "label": "The Broadside Ballad", "kicker": "IMPECCABLE’S PICK", "lineage": "street-sold ballad sheets", "thesis": "Every release printed as the day’s ballad sheet.", "palette": ["#1f1c18", "#efe5d0", "#a33327"], "materials": ["woodcut", "rag paper"], "viewport": "One tall sheet, the newest release as today’s ballad.", "risk": "Also the direction most runs in this category land on.", "comp": ".impeccable/mocks/decision/model-pick.webp" },
-        { "id": "challenger-teletext", "label": "Teletext Service", "verdict": "competitive", "lineage": "broadcast teletext magazines", "thesis": "The catalog as a broadcast index: pages, not sections.", "palette": ["#0000c0", "#ffff00", "#00c000", "#ffffff"], "materials": ["block mosaic", "phosphor glow"], "viewport": "P100 index page, releases as numbered rows.", "case": "Fuses cleanly: releases map to numbered pages; loses narrowly on clarity.", "risk": "Reads retro-novelty when the grid is not strict.", "comp": ".impeccable/mocks/decision/challenger-teletext.webp", "hero": "https://impeccable.style/worlds/cards/broadcast-programming-teletext-service-hero.webp" },
-        { "id": "challenger-microfiche", "label": "Microfiche Reader", "verdict": "declined", "lineage": "library microfiche stations", "palette": ["#101418", "#9fb4c0"], "materials": ["film grain", "backlit glass"], "case": "Fuses poorly: listeners do not identify with archival retrieval.", "kept": "Total environmental commitment.", "hero": "https://impeccable.style/worlds/cards/archives-microfiche-reader-hero.webp" }
+        { "id": "challenger-teletext", "label": "Teletext Service", "verdict": "competitive", "lineage": "broadcast teletext magazines", "thesis": "The catalog as a broadcast index: pages, not sections.", "palette": ["#0000c0", "#ffff00", "#00c000", "#ffffff"], "materials": ["block mosaic", "phosphor glow"], "viewport": "P100 index page, releases as numbered rows.", "case": "Fuses cleanly: releases map to numbered pages; loses narrowly on clarity.", "risk": "Reads retro-novelty when the grid is not strict.", "comp": ".impeccable/mocks/decision/challenger-teletext.webp", "hero": card("broadcast-programming-teletext-service", "hero") },
+        { "id": "challenger-microfiche", "label": "Microfiche Reader", "verdict": "declined", "lineage": "library microfiche stations", "palette": ["#101418", "#9fb4c0"], "materials": ["film grain", "backlit glass"], "case": "Fuses poorly: listeners do not identify with archival retrieval.", "kept": "Total environmental commitment.", "hero": card("archives-microfiche-reader", "hero") }
       ],
       "reroll": { "registers": ["safer", "bolder"] },
       "buildPath": { "value": "comp", "toggle": true },
@@ -1128,7 +1183,7 @@ fn schema_json() -> Value {
     })
 }
 
-const SCHEMA_NOTE: &str = "\nOption ids return verbatim in ANSWER; \"reroll\" and \"canon\" are reserved. hero/board/comp accept URLs or local paths; comp slots may point at files that do not exist yet (serve first, generate after; the page polls until they land, so never block serving on generation). hero on a challenger is the inspiration it draws from and renders picture-in-picture beside the comp, never as the promise of the build. verdict routes rendering: \"wins\" and \"competitive\" challengers keep full cards, \"declined\" ones render demoted after them (narrow, quiet, art as a labeled thumb, \"Adopt anyway\"), with their kept line on the front; the page reorders declined cards to the end on its own. raised on the assigned card renders each donation as a named raise line. Salience parity: when the assigned card declares no comp (no image generation this round), catalog art on every card demotes to a labeled thumb, so what looks important is the verdict’s call, never rendering luck. canonCard renders the standing exit as a subordinate card with the same anatomy; without it, canon stays a quiet footer action. Include canon only for visual-direction rounds; never present it as your own recommendation. The pick card is a kicker convention, not a field: kicker \"IMPECCABLE’S PICK\" on your top-ranked grounded candidate, one at most, never in the lead slot. Every card gets the full anatomy, challengers, canon, and declined included: thesis, palette, materials, viewport, risk; the seed already hands you each challenger’s system rules, so a card with no palette chips is an authoring gap, not a data gap. Keep thesis and each fact to one short sentence: the card front shows thesis, identity, and a two-line risk, while first viewport and the case read on the card back behind the Details chip, so long facts cost the reader a flip, not the page its scanability. A card with no imagery at all has no back; its full read renders on the front, so a text-only round loses nothing. A card may declare \"html\", a local path to one self-contained HTML file of the first viewport (1440 x 900 by default; \"htmlFrame\": \"390x844\" names a phone or native surface's first screen): the page draws it in the media slot as a skeleton (text under 22px becomes bars, so composition, palette and display type read and the copy does not) once the file lands, polling until it does, counts only a file written after the round was served, and opens the file as written from the expand chip; code-led and image-less rounds use it, a comp face wins over it, and ANSWER carries the picked card's html. A card with neither may declare \"wireframe\" ({\"cols\":12,\"rows\":10,\"regions\":[{\"label\":\"nav rail\",\"x\":0,\"y\":0,\"w\":3,\"h\":10,\"accent\":true}]}): the page draws it as a layout schematic in the media slot; surface-scope rounds use it on code-led builds, it never counts toward salience, and the card keeps its full read on the front. The comp slot carries the card’s full-fidelity direction comp (the legacy key \"sketch\" is accepted as an alias). Comp aspect follows the surface: portrait at device viewport for native or mobile-first surfaces, landscape otherwise; the page adapts its cards to either. reroll accepts true or { \"registers\": [\"safer\", \"bolder\"] }: the register buttons steer the next hand along the familiar-to-bold axis, the answer carries \"register\", and you re-run concept-seed with --register <value> for the next round; offer the registers on direction rounds, and never pre-select one. buildPath rides the payload as { \"value\": \"comp\"|\"code\", \"toggle\": true }: the value is the recorded default (.impeccable/config.json buildPath, or .impeccable/config.local.json where one machine differs) and the toggle renders a footer switch whose flip binds that session only; the ANSWER then carries buildPath plus buildPathFlipped. On a code-led round each card still declares its comp path as a flip reserve: wireframes render, and a flip to comp makes --wait return once with BUILD PATH FLIPPED so you generate the comps into the declared slots while the round stays open; a flip back to code is free, and a comp that already landed stays as the critique reference. The toggle may only be offered when image generation exists: a harness with no image tool and no API key never sets toggle: true, so the choice never renders where comps cannot be made, and code-led simply rides as the untoggleable value. followup: true keeps the table open after a pick for a second round via --update; send the next payload immediately, the page is waiting on it.";
+const SCHEMA_NOTE: &str = "comp slots may point at files that do not exist yet (serve first, generate after; the page polls until they land, so never block serving on generation). hero on a challenger is the inspiration it draws from and renders picture-in-picture beside the comp, never as the promise of the build. verdict routes rendering: \"wins\" and \"competitive\" challengers keep full cards, \"declined\" ones render demoted after them (narrow, quiet, art as a labeled thumb, \"Adopt anyway\"), with their kept line on the front; the page reorders declined cards to the end on its own. raised on the assigned card renders each donation as a named raise line. Salience parity: when the assigned card declares no comp (no image generation this round), catalog art on every card demotes to a labeled thumb, so what looks important is the verdict’s call, never rendering luck. canonCard renders the standing exit as a subordinate card with the same anatomy; without it, canon stays a quiet footer action. Include canon only for visual-direction rounds; never present it as your own recommendation. The pick card is a kicker convention, not a field: kicker \"IMPECCABLE’S PICK\" on your top-ranked grounded candidate, one at most, never in the lead slot. Every card gets the full anatomy, challengers, canon, and declined included: thesis, palette, materials, viewport, risk; the seed already hands you each challenger’s system rules, so a card with no palette chips is an authoring gap, not a data gap. Keep thesis and each fact to one short sentence: the card front shows thesis, identity, and a two-line risk, while first viewport and the case read on the card back behind the Details chip, so long facts cost the reader a flip, not the page its scanability. A card with no imagery at all has no back; its full read renders on the front, so a text-only round loses nothing. A card may declare \"html\", a local path to one self-contained HTML file of the first viewport (1440 x 900 by default; \"htmlFrame\": \"390x844\" names a phone or native surface's first screen): the page draws it in the media slot as a skeleton (text under 22px becomes bars, so composition, palette and display type read and the copy does not) once the file lands, polling until it does, counts only a file written after the round was served, and opens the file as written from the expand chip; code-led and image-less rounds use it, a comp face wins over it, and ANSWER carries the picked card's html. A card with neither may declare \"wireframe\" ({\"cols\":12,\"rows\":10,\"regions\":[{\"label\":\"nav rail\",\"x\":0,\"y\":0,\"w\":3,\"h\":10,\"accent\":true}]}): the page draws it as a layout schematic in the media slot; surface-scope rounds use it on code-led builds, it never counts toward salience, and the card keeps its full read on the front. The comp slot carries the card’s full-fidelity direction comp (the legacy key \"sketch\" is accepted as an alias). Comp aspect follows the surface: portrait at device viewport for native or mobile-first surfaces, landscape otherwise; the page adapts its cards to either. reroll accepts true or { \"registers\": [\"safer\", \"bolder\"] }: the register buttons steer the next hand along the familiar-to-bold axis, the answer carries \"register\", and you re-run concept-seed with --register <value> for the next round; offer the registers on direction rounds, and never pre-select one. buildPath rides the payload as { \"value\": \"comp\"|\"code\", \"toggle\": true }: the value is the recorded default (.impeccable/config.json buildPath, or .impeccable/config.local.json where one machine differs) and the toggle renders a footer switch whose flip binds that session only; the ANSWER then carries buildPath plus buildPathFlipped. On a code-led round each card still declares its comp path as a flip reserve: wireframes render, and a flip to comp makes --wait return once with BUILD PATH FLIPPED so you generate the comps into the declared slots while the round stays open; a flip back to code is free, and a comp that already landed stays as the critique reference. The toggle may only be offered when image generation exists: a harness with no image tool and no API key never sets toggle: true, so the choice never renders where comps cannot be made, and code-led simply rides as the untoggleable value. followup: true keeps the table open after a pick for a second round via --update; send the next payload immediately, the page is waiting on it.";
 
 /// JS: Number(arg('timeout','900')) etc.
 fn js_number_arg(a: &Args, name: &str, fallback: &str) -> f64 {
@@ -1139,10 +1194,25 @@ fn sleep_ms(ms: u64) {
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
-fn read_json_file(p: &str) -> Result<Value, String> {
+fn parse_payload(text: &str, allow_remote: bool) -> Result<Value, serde_json::Error> {
+    let mut payload: Value = serde_json::from_str(text)?;
+    if !allow_remote {
+        if let Some(options) = payload.get_mut("options").and_then(Value::as_array_mut) {
+            for card in options {
+                keep_local_refs(card);
+            }
+        }
+        if let Some(canon) = payload.get_mut("canonCard") {
+            keep_local_refs(canon);
+        }
+    }
+    Ok(payload)
+}
+
+fn read_json_file(p: &str, allow_remote: bool) -> Result<Value, String> {
     let text = std::fs::read(p).map_err(|e| crate::util::node_read_error(p, &e))?;
-    let text = String::from_utf8_lossy(&text).into_owned();
-    serde_json::from_str::<Value>(&text).map_err(|e| format!("SyntaxError: {}", js_json_error(&text, &e)))
+    let text = String::from_utf8_lossy(&text);
+    parse_payload(&text, allow_remote).map_err(|e| format!("SyntaxError: {}", js_json_error(&text, &e)))
 }
 
 fn js_json_error(text: &str, e: &serde_json::Error) -> String {
@@ -1154,6 +1224,7 @@ fn js_json_error(text: &str, e: &serde_json::Error) -> String {
 pub fn run(argv: &[String], io: &mut Io) -> i32 {
     let a = Args { argv };
     let env = io.env.clone();
+    let allow_remote = online(&env);
     let cwd = io.cwd.to_string_lossy().into_owned();
     if env_set(&env, "IMPECCABLE_QUESTION_DISABLED") {
         io.out("serve-question: disabled in this session (no browser); use the structured question tool instead.\n");
@@ -1186,8 +1257,9 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
     let qdir = jsp::join(&[&cwd, ".impeccable", "questions"]);
 
     if a.has("schema") {
-        io.out(&format!("{}\n", json_pretty(&schema_json())));
-        io.out(&format!("{}\n", SCHEMA_NOTE));
+        io.out(&format!("{}\n", json_pretty(&schema_json(allow_remote))));
+        let sources = if allow_remote { "URLs or local paths" } else { "local paths only (omit missing hero and board images; URLs require explicit permission and IMPECCABLE_ONLINE=1)" };
+        io.out(&format!("\nOption ids return verbatim in ANSWER; \"reroll\" and \"canon\" are reserved. hero/board/comp accept {sources}; {SCHEMA_NOTE}\n"));
         return 0;
     }
 
@@ -1323,7 +1395,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             io.err("serve-question: --update needs --key and --payload\n");
             return 1;
         };
-        let next_round = match read_json_file(&jsp::resolve(&invoked_cwd, &[&pp])) {
+        let next_round = match read_json_file(&jsp::resolve(&invoked_cwd, &[&pp]), allow_remote) {
             Ok(v) => v,
             Err(msg) => {
                 io.err(&format!("{}\n", msg));
@@ -1356,10 +1428,12 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             io.err(&format!("serve-question: could not record the hand ({}); nothing was delivered. Make .impeccable/questions/ writable and rerun --update on the same key.\n", e));
             return 1;
         }
+        // The daemon may have started online even if this update did not.
+        if let Err(e) = write_atomic(&next_file(&qdir, &key), &json_compact(&next_round)) {
+            io.err(&format!("serve-question: could not deliver the next round ({e}).\n"));
+            return 1;
+        }
         take_roll(&qdir, roll.as_deref(), &next_round);
-        let delivered = next_file(&qdir, &key);
-        let _ = std::fs::copy(jsp::resolve(&invoked_cwd, &[&pp]), &delivered);
-        touch_now(&delivered);
         io.out("next round delivered; the page reloads itself\n");
         if comps_expected(&next_round, &cwd, Some(&hand)) {
             io.out(&visualize_next_line(&env, &cwd, Some(&hand)));
@@ -1372,7 +1446,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             io.err("serve-question: --start needs --payload <file>\n");
             return 1;
         };
-        let start_payload = match read_json_file(&jsp::resolve(&cwd, &[&pp])) {
+        let start_payload = match read_json_file(&jsp::resolve(&cwd, &[&pp]), allow_remote) {
             Ok(v) => v,
             Err(msg) => {
                 io.err(&format!("{}\n", msg));
@@ -1485,7 +1559,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
     let state = Arc::new(Mutex::new(ServerState::new(cwd.clone(), qdir.clone(), detached_key.clone(), idle_grace_ms)));
     {
         let mut st = state.lock().unwrap();
-        if let Err(msg) = st.load_round(&raw) {
+        if let Err(msg) = st.load_round(&raw, allow_remote) {
             io.err(&format!("serve-question: {}\n", msg));
             return 1;
         }
@@ -1564,7 +1638,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             if let Some(pending) = st.next_file() {
                 if exists(&pending) {
                     if let Some(text) = safe_read(&pending) {
-                        let _ = st.load_round(&text);
+                        let _ = st.load_round(&text, allow_remote);
                     }
                     let _ = std::fs::remove_file(&pending);
                     st.last_claim_at = now_ms();
@@ -1583,7 +1657,12 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
                 }
             }
             let html = st.page(st.awaiting_next);
-            request.respond(&Response::new(200).header("content-type", "text/html; charset=utf-8").text(&html));
+            let mut resp = Response::new(200).header("content-type", "text/html; charset=utf-8").text(&html);
+            if !allow_remote {
+                // Palette CSS and embedded sketches must stay on the picker origin too.
+                resp = resp.header("content-security-policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
+            }
+            request.respond(&resp);
             continue;
         }
         if method == "POST" && path == "/heartbeat" {
@@ -1647,12 +1726,13 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
                 Some(text) => {
                     // A sketch is agent-written HTML served on the page's own
                     // origin, so it never gets that origin: the CSP sandboxes it
-                    // and closes every network path but its fonts. The skeleton
+                    // and permits remote fonts only online. The skeleton
                     // view runs the injected pass; the raw view runs nothing.
                     let raw = query_param(&query, "raw").is_some();
                     let body = if raw { text } else { with_skeleton(&text) };
+                    let fonts = if allow_remote { " https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:" } else { "; font-src data:" };
                     let csp = format!(
-                        "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data: blob:; script-src {}; connect-src 'none'; base-uri 'none'; form-action 'none'; {}; frame-ancestors 'self'",
+                        "default-src 'none'; style-src 'unsafe-inline'{fonts}; img-src data: blob:; script-src {}; connect-src 'none'; base-uri 'none'; form-action 'none'; {}; frame-ancestors 'self'",
                         if raw { "'none'" } else { "'unsafe-inline'" },
                         if raw { "sandbox" } else { "sandbox allow-scripts" }
                     );
@@ -1886,13 +1966,6 @@ fn parse_request_url(raw: &str) -> Option<(String, String)> {
     Some((u.pathname, search))
 }
 
-fn touch_now(p: &str) {
-    // Update mtime to now: rewrite the bytes (portable, no filetime crate).
-    if let Ok(b) = std::fs::read(p) {
-        let _ = std::fs::write(p, b);
-    }
-}
-
 fn random_key() -> String {
     // Math.random().toString(16).slice(2, 10)
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -2020,8 +2093,8 @@ impl ServerState {
     }
 
     /// JS: loadRound(json)
-    fn load_round(&mut self, json: &str) -> Result<(), String> {
-        let parsed: Value = serde_json::from_str(json).map_err(|e| format!("{}", e))?;
+    fn load_round(&mut self, json: &str, allow_remote: bool) -> Result<(), String> {
+        let parsed = parse_payload(json, allow_remote).map_err(|e| e.to_string())?;
         let ok = parsed.get("options").and_then(|o| o.as_array()).map(|o| !o.is_empty()).unwrap_or(false);
         if !ok {
             return Err("payload needs an options array".into());
@@ -3382,8 +3455,7 @@ mod tests {
         ]);
         let kept = dealt_worlds(Some(&roll("direction", now_ms(), &odd)), &page);
         assert_eq!(kept.iter().map(|w| w["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["kept"]);
-        // The engine requests a card URL unasked only under the card base
-        // or at an https, named, public-looking host.
+        // The online allowlist accepts only the card base or a public-looking HTTPS host.
         let env = Env::new();
         for ok in ["https://impeccable.style/worlds/cards/a.webp", "https://cdn.example.com/a.webp", "https://cdn.example.com:8443/a.webp", "https://cards.example.xn--p1ai/a.webp"] {
             assert!(card_fetch_allowed(&env, ok), "{ok}");
@@ -3415,6 +3487,63 @@ mod tests {
     }
 
     #[test]
+    fn offline_rounds_keep_local_images_and_drop_remote_refs_even_on_legacy_answers() {
+        let dir = temp_project("offline-page");
+        write_file(&dir.join("board.png"), b"local");
+        let mut state = ServerState::new(dir.to_string_lossy().into_owned(), String::new(), None, 1000.0);
+        let payload = json!({
+            "options": [
+                {"id":"a", "hero":"https://cards.test/a.webp", "board":"board.png", "comp":"http://cards.test/comp.png"},
+                {"id":"b", "board":"//cards.test/b.webp", "sketch":"https://cards.test/b.webp", "html":" HTTPS://cards.test/b.html"},
+                {"id":"c", "comp":"local.png", "hero": ["https://cards.test/hero.webp"]}
+            ],
+            "canonCard":{"hero":"https://cards.test/canon.webp", "comp":"https://cards.test/canon.png"},
+            "buildPath":{"value":"comp", "toggle":true}
+        }).to_string();
+        state.load_round(&payload, false).unwrap();
+        assert_eq!(missing_direction_comps(&state.payload), vec!["a", "b", "canonCard"]);
+        let page = state.page(false);
+        assert!(!page.contains("cards.test"));
+        assert!(page.contains("src=\"/img/0\"") && page.contains("data-comp=\"/img/1\""));
+        state.load_round(&schema_json(true).to_string(), true).unwrap();
+        let page = state.page(false);
+        assert!(page.contains("https://impeccable.style/worlds/cards/posters-covers-sleeves-fillmore-handbill-hero.webp"));
+        assert!(!schema_json(false).to_string().contains("https://"));
+        let out = answer_lines(r#"{"optionId":"a","board":"board.png","hero":"https://cards.test/hero","comp":"//cards.test/comp","html":"\\\\cards.test\\page"}"#);
+        assert!(out.contains("board.png") && out.contains("CHOSEN CARD:"));
+        assert!(!out.contains("cards.test") && !out.contains("download") && !out.contains("CHOSEN COMP") && !out.contains("CHOSEN SKETCH"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offline_updates_use_only_cached_images_even_with_a_card_base_override() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let card_base = format!("{base}/cards");
+        let dir = temp_project("offline-cards");
+        write_state(&dir, &json!({ "pid": std::process::id(), "port": 1, "url": "http://127.0.0.1:1/" }));
+        std::fs::write(dir.join("p.json"), direction_round(true).to_string()).unwrap();
+        let update = |env: &[(&str, &str)]| run_env(&dir, env, &["--update", "--key", "k1", "--payload", "p.json"]);
+        write_dealt_roll(&dir, "direction", now_ms(), &two_worlds(&base));
+        let (code, out) = update(&[("IMPECCABLE_CARD_BASE", &card_base)]);
+        assert_eq!(code, 0);
+        assert_eq!(next_line(&out), NEXT_TODAY);
+        assert!(!std::fs::read_to_string(dir.join(".impeccable/questions/k1.next.json")).unwrap().contains("https://x/"));
+        std::fs::create_dir_all(dir.join(WORLD_CARDS_DIR)).unwrap();
+        write_file(&dir.join(WORLD_CARDS_DIR).join("local-hero.png"), b"kept");
+        write_file(&dir.join(WORLD_CARDS_DIR).join("broadcast-teletext-board.jpg"), b"kept");
+        let mut worlds = two_worlds(&base);
+        worlds[0] = json!({"id":"local", "board":"", "hero":""});
+        write_dealt_roll(&dir, "direction", now_ms(), &worlds);
+        let (code, out) = update(&[("IMPECCABLE_CARD_BASE", &card_base), ("IMPECCABLE_ONLINE", "true")]);
+        assert_eq!(code, 0);
+        assert!(out.contains("local-hero.png") && out.contains("broadcast-teletext-board.jpg"), "{out}");
+        assert!(!out.contains(&base) && !out.contains("download") && !out.contains("--ref"), "{out}");
+        assert!(server.try_recv().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn next_line_fetches_and_names_the_dealt_worlds_card_images() {
         let _proxy_lock = crate::http::PROXY_ENV_LOCK.lock().unwrap();
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -3433,7 +3562,7 @@ mod tests {
         // Two dealt worlds: four files land in the workspace and the line
         // names them, after the page took the roll (the record is gone).
         write_dealt_roll(&dir, "direction", now_ms(), &two_worlds(&base));
-        let (code, out) = update(&[]);
+        let (code, out) = update(&[("IMPECCABLE_ONLINE", "1")]);
         assert_eq!(code, 0);
         assert_eq!(next_line(&out), format!("{}{}{}", NEXT_TODAY.trim_end(), SENTENCE, FILES));
         assert!(read_roll(&qdir).is_none());
@@ -3487,7 +3616,7 @@ mod tests {
         ]);
         write_dealt_roll(&dir, "direction", now_ms(), &worlds);
         let card_base = format!("{base}/cards");
-        let (code, out) = run_env(&dir, &[("IMPECCABLE_CARD_BASE", card_base.as_str())], &["--update", "--key", "k1", "--payload", "p.json"]);
+        let (code, out) = run_env(&dir, &[("IMPECCABLE_ONLINE", "1"), ("IMPECCABLE_CARD_BASE", card_base.as_str())], &["--update", "--key", "k1", "--payload", "p.json"]);
         assert_eq!(code, 0);
         assert!(out.starts_with("next round delivered; the page reloads itself\n"), "{out}");
         let line = next_line(&out);
@@ -3517,7 +3646,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".impeccable/mocks/worlds")).unwrap();
         write_file(&dir.join(".impeccable/mocks/worlds/broadcast-teletext-hero.webp"), b"kept");
         write_dealt_roll(&dir, "direction", now_ms(), &two_worlds(&base));
-        let (code, out) = run_env(&dir, &[("IMPECCABLE_IMAGE_GEN_FAKE", "1")], &["--update", "--key", "k1", "--payload", "p.json"]);
+        let (code, out) = run_env(&dir, &[("IMPECCABLE_ONLINE", "1"), ("IMPECCABLE_IMAGE_GEN_FAKE", "1"), ("IMPECCABLE_CARD_BASE", &format!("{base}/cards"))], &["--update", "--key", "k1", "--payload", "p.json"]);
         assert_eq!(code, 0);
         assert!(next_line(&out).ends_with(&format!("WORLD CARDS: print-fillmore-handbill board {base}/cards/print-fillmore-handbill.webp hero {base}/cards/print-fillmore-handbill-hero.webp | broadcast-teletext board {base}/cards/broadcast-teletext.png?v=3 hero .impeccable/mocks/worlds/broadcast-teletext-hero.webp\n")), "{out}");
         assert!(server.recv_timeout(std::time::Duration::from_millis(300)).unwrap().is_none());
@@ -3530,7 +3659,7 @@ mod tests {
         let dir = temp_project("world-cards-hand");
         let cwd = dir.to_string_lossy().into_owned();
         let qdir = jsp::join(&[&cwd, ".impeccable", "questions"]);
-        let fake = [("IMPECCABLE_IMAGE_GEN_FAKE", "1")];
+        let fake = [("IMPECCABLE_ONLINE", "1"), ("IMPECCABLE_IMAGE_GEN_FAKE", "1")];
         let worlds = two_worlds("https://cards.test");
         let mut code_led = direction_round(true);
         code_led["buildPath"]["value"] = json!("code");

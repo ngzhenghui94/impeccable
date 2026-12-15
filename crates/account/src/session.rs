@@ -104,9 +104,7 @@ impl Session {
         .flatten()
     }
 
-    /// `load_for_upload`, waiting up to `wait` for the sign-in lock instead of trying it once:
-    /// for a worker another worker may be starting beside (`context` starts the switch and
-    /// taste refreshes together), so the second waits its turn rather than skipping (REN-2056 walk).
+    /// `load_for_upload`, allowing concurrent refreshes to wait for the sign-in lock.
     pub(crate) fn load_for_upload_waiting(account: &Account, wait: std::time::Duration) -> Option<Session> {
         let account = account.clone();
         let lock_wait = wait.saturating_sub(std::time::Duration::from_millis(250));

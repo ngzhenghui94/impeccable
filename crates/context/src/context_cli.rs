@@ -13,9 +13,6 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-const CHECK_INTERVAL_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
-const RENOTIFY_INTERVAL_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
-const FETCH_TIMEOUT_MS: u64 = 1200;
 // Claude Code truncates Bash output at 30,000 characters by default; the headroom keeps the trailing directives visible.
 const OUTPUT_BUDGET_CHARS: usize = 24_000;
 
@@ -255,7 +252,7 @@ fn append_build_path_directive(parts: &mut Parts, ctx: &Ctx, cwd: &str) {
 }
 
 fn append_image_gen_directive(parts: &mut Parts, env: &Env, provider: &Provider) {
-    if !env.get("OPENAI_API_KEY").map(|v| !v.is_empty()).unwrap_or(false) {
+    if !impeccable_common::online(env) || !env.get("OPENAI_API_KEY").is_some_and(|v| !v.is_empty()) {
         return;
     }
     parts.push([
@@ -273,11 +270,12 @@ fn append_image_gen_directive(parts: &mut Parts, env: &Env, provider: &Provider)
 /// settles on the world either way, so the boot says the world outranks the code.
 fn append_seeded_world_directive(parts: &mut Parts, ctx: &Ctx) {
     let Some(id) = seeded_world(ctx.design.as_deref()) else { return };
+    let image = "Use a local copy of the `Reference image:` in DESIGN.md if available. Otherwise work from DESIGN.md alone. Ask the user for approval before downloading any image.";
     if ctx.has_visual_implementation {
-        parts.push(format!("SEEDED_WORLD: DESIGN.md names the catalog world `{id}`, seeded by `impeccable world`. The person chose this world, so it is this project's visual authority, above the styles already in code: code built in it extends it, and styles that predate the seed, such as a starter template's CSS, are no incumbent world to inherit or preserve. Never roll, re-pick, or replace it on your own initiative; an explicit request from the person for a redesign or a different world overrides this, so follow the redesign flow in reference/new-work.md, whose direction roll passes `--replace-world`. Until a build has resolved it, build inside it per the seeded-world case in reference/new-work.md, and download the `Reference image:` named in DESIGN.md into the workspace and look at it before designing, on a code-led build too: it is the one picture of this world. Once a build carries it and `document` has recorded it, it is the established world."));
+        parts.push(format!("SEEDED_WORLD: DESIGN.md names the catalog world `{id}`, seeded by `impeccable world`. The person chose this world, so it is this project's visual authority, above the styles already in code: code built in it extends it, and styles that predate the seed, such as a starter template's CSS, are no incumbent world to inherit or preserve. Never roll, re-pick, or replace it on your own initiative; an explicit request from the person for a redesign or a different world overrides this, so follow the redesign flow in reference/new-work.md, whose direction roll passes `--replace-world`. Until a build has resolved it, build inside it per the seeded-world case in reference/new-work.md. {image} Once a build carries it and `document` has recorded it, it is the established world."));
         return;
     }
-    parts.push(format!("SEEDED_WORLD: DESIGN.md was seeded from the catalog world `{id}` by `impeccable world`, and no code carries it yet. The person chose this world, so it is this project's visual authority: build inside it per the seeded-world case in reference/new-work.md, and never roll, re-pick, or replace it on your own initiative; an explicit request from the person for a redesign or a different world overrides this, so follow the redesign flow in reference/new-work.md, whose direction roll passes `--replace-world`. Before designing, download the `Reference image:` named in DESIGN.md into the workspace and look at it, on a code-led build too: it is the one picture of this world."));
+    parts.push(format!("SEEDED_WORLD: DESIGN.md was seeded from the catalog world `{id}` by `impeccable world`, and no code carries it yet. The person chose this world, so it is this project's visual authority: build inside it per the seeded-world case in reference/new-work.md, and never roll, re-pick, or replace it on your own initiative; an explicit request from the person for a redesign or a different world overrides this, so follow the redesign flow in reference/new-work.md, whose direction roll passes `--replace-world`. {image}"));
 }
 
 fn append_autonomy_counter_directive(parts: &mut Parts) {
@@ -636,7 +634,7 @@ fn build_target_selection_directive(sel: &TargetSelection) -> String {
     )
 }
 
-// ─── Update check ──────────────────────────────────────────────────────────
+// ─── Installed skill version ───────────────────────────────────────────────
 
 static FRONTMATTER_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?s)^---[ \t]*\r?\n(.*?)\r?\n---(?:[ \t]*\r?\n|[ \t]*$)").unwrap()
@@ -721,129 +719,6 @@ pub(crate) fn read_local_skill_version(provider: &Provider) -> Option<String> {
 /// dir the way every verb does (`IMPECCABLE_SKILL_DIR`, else the binary's path).
 pub fn installed_skill_version(env: &Env, cwd: &str) -> Option<String> {
     read_local_skill_version(&crate::provider::detect(env, cwd))
-}
-
-fn update_cache_path(env: &Env) -> String {
-    match env.get("IMPECCABLE_UPDATE_CACHE").filter(|v| !v.is_empty()) {
-        Some(p) => p.clone(),
-        None => jsp::join(&[&homedir(env), ".impeccable", "update-check.json"]),
-    }
-}
-
-fn compare_semver(a: &str, b: &str) -> i64 {
-    let parse = |s: &str| -> Vec<i64> { s.split('.').map(|n| js_parse_int(n).unwrap_or(0)).collect() };
-    let pa = parse(a);
-    let pb = parse(b);
-    for i in 0..pa.len().max(pb.len()) {
-        let d = pa.get(i).copied().unwrap_or(0) - pb.get(i).copied().unwrap_or(0);
-        if d != 0 {
-            return d;
-        }
-    }
-    0
-}
-
-/// `parseInt(n, 10) || 0` semantics: leading digits (after optional sign/ws), NaN -> 0.
-pub fn js_parse_int(s: &str) -> Option<i64> {
-    let t = js_trim(s);
-    let (neg, rest) = if let Some(r) = t.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = t.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, t)
-    };
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    let v: i64 = digits.parse().unwrap_or(i64::MAX);
-    Some(if neg { -v } else { v })
-}
-
-fn fetch_latest_skill_version(env: &Env) -> Option<String> {
-    let host = env
-        .get("IMPECCABLE_UPDATE_HOST")
-        .filter(|v| !v.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "https://impeccable.style".to_string());
-    let host = host.strip_suffix('/').unwrap_or(&host).to_string();
-    let url = format!("{}/api/version", host);
-    let agent = crate::http::agent_builder(&url)
-        .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
-        .build();
-    let res = agent.get(&url).call().ok()?;
-    if res.status() < 200 || res.status() >= 300 {
-        return None;
-    }
-    let text = res.into_string().ok()?;
-    let data: Value = serde_json::from_str(&text).ok()?;
-    data.get("skills").and_then(|v| v.as_str()).map(|s| s.to_string())
-}
-
-fn build_update_directive(local: &str, latest: &str) -> String {
-    format!(
-        "UPDATE_AVAILABLE: A newer Impeccable skill is available (installed v{}, latest v{}). Mention it once, in this form: \"A newer Impeccable (v{}) is available. Update now? It runs `npx impeccable update`.\" Do not run `npx impeccable update` in this turn, whatever the user answers: it rewrites the skill files this session is reading, and the update only takes effect in the next session, so there is nothing to gain now. Run it in a later turn, only after the user has asked for it in their own words. Continue the current task now without waiting, and do not raise this again.",
-        local, latest, latest
-    )
-}
-
-fn update_check_disabled_by_config(cwd: &str) -> bool {
-    let mut value: Option<bool> = None;
-    for name in ["config.json", "config.local.json"] {
-        if let Some(raw) = read_json(&jsp::join(&[cwd, ".impeccable", name])) {
-            if let Some(b) = raw.as_object().and_then(|o| o.get("updateCheck")).and_then(|v| v.as_bool()) {
-                value = Some(b);
-            }
-        }
-    }
-    value == Some(false)
-}
-
-/// JS: computeUpdateDirective()
-pub fn compute_update_directive(cwd: &str, env: &Env, provider: &Provider) -> Option<String> {
-    if env.get("IMPECCABLE_NO_UPDATE_CHECK").map(|v| !v.is_empty()).unwrap_or(false) {
-        return None;
-    }
-    if update_check_disabled_by_config(cwd) {
-        return None;
-    }
-    let local = read_local_skill_version(provider)?;
-    if local.is_empty() {
-        return None;
-    }
-    let now = now_ms();
-    let cache_path = update_cache_path(env);
-    let mut cache: Map<String, Value> = read_json(&cache_path).and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    let last_check = cache.get("lastCheck").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    if last_check == 0.0 || now - last_check > CHECK_INTERVAL_MS {
-        let latest = fetch_latest_skill_version(env);
-        cache.insert("lastCheck".into(), Value::from(now as i64));
-        if let Some(l) = latest {
-            if !l.is_empty() {
-                cache.insert("latestVersion".into(), Value::String(l));
-            }
-        }
-        write_update_cache(&cache_path, &cache);
-    }
-    let latest = cache.get("latestVersion").and_then(|v| v.as_str()).map(|s| s.to_string())?;
-    if latest.is_empty() || compare_semver(&latest, &local) <= 0 {
-        return None;
-    }
-    let notified = cache.get("notifiedVersion").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let notified_at = cache.get("notifiedAt").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    if notified.as_deref() == Some(latest.as_str()) && notified_at != 0.0 && now - notified_at < RENOTIFY_INTERVAL_MS {
-        return None;
-    }
-    cache.insert("notifiedVersion".into(), Value::String(latest.clone()));
-    cache.insert("notifiedAt".into(), Value::from(now as i64));
-    write_update_cache(&cache_path, &cache);
-    Some(build_update_directive(&local, &latest))
-}
-
-fn write_update_cache(path: &str, cache: &Map<String, Value>) {
-    let _ = std::fs::create_dir_all(jsp::dirname(path));
-    let _ = std::fs::write(path, json_compact(&Value::Object(cache.clone())));
 }
 
 // ─── native refs ───────────────────────────────────────────────────────────
@@ -941,7 +816,6 @@ pub fn run_with_hook_repair(
             io.out(&format!("{}\n", notices.join(" ")));
         }
     }
-    let update_directive = compute_update_directive(&cwd, &env, &provider);
     let cmd = &provider.command;
 
     if !ctx.has_product {
@@ -986,9 +860,6 @@ pub fn run_with_hook_repair(
         }
         append_image_tools_directive(&mut parts, &env);
         append_staleness_directive(&mut parts, &ctx, &options, &cwd, &env, &provider);
-        if let Some(u) = update_directive {
-            parts.push(u);
-        }
         append_taste(&mut parts, &env, crate::taste::focus(args, &ctx));
         io.out(&parts.render());
         return 0;
@@ -1027,9 +898,6 @@ pub fn run_with_hook_repair(
                 parts.push(format!("WARNING: PRODUCT.md's `## Platform` value `{}` is not recognized; treating the project as `web`. Valid values are `web`, `ios`, `android`, or `adaptive` (cross-platform, ships both). If this project is native, fix the field (name the design language the app renders, not the toolchain) and surface it to the user.", raw));
             }
         }
-    }
-    if let Some(u) = update_directive {
-        parts.push(u);
     }
     append_taste(&mut parts, &env, crate::taste::focus(args, &ctx));
     io.out(&parts.render());
@@ -1226,6 +1094,28 @@ mod skill_version_tests {
         parts.push("# DESIGN.md (map; full file: DESIGN.md)\n\nmap".into());
         insert_taste(&mut parts, "TASTE".into());
         assert_eq!(parts.0[0].text(), "TASTE");
+    }
+
+    #[test]
+    fn context_ignores_a_cached_update_even_when_online() {
+        let root = std::env::temp_dir().join(format!("impeccable-version-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("SKILL.md"), "---\nversion: 1.0.0\n---\n").unwrap();
+        let cache_path = root.join("update-check.json");
+        let cache = serde_json::json!({"lastCheck": super::now_ms(), "latestVersion": "9.9.9"}).to_string();
+        std::fs::write(&cache_path, &cache).unwrap();
+        let env = crate::util::Env::from([
+            ("HOME".into(), root.display().to_string()),
+            ("USERPROFILE".into(), root.display().to_string()),
+            ("IMPECCABLE_SKILL_DIR".into(), root.display().to_string()),
+            ("IMPECCABLE_UPDATE_CACHE".into(), cache_path.display().to_string()),
+            ("IMPECCABLE_ONLINE".into(), "1".into()),
+        ]);
+        let (mut io, cap) = impeccable_common::Io::captured("", root.clone(), env);
+        assert_eq!(super::run(&[], &mut io), 0);
+        assert!(!String::from_utf8_lossy(&cap.stdout.borrow()).contains("UPDATE_AVAILABLE"));
+        assert_eq!(std::fs::read_to_string(cache_path).unwrap(), cache);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Values recorded from origin/main's `parseSkillFrontmatterVersion` (#703).
@@ -2027,7 +1917,7 @@ mod seeded_world_tests {
         assert_eq!(crate::context::has_visual_implementation(&project.to_string_lossy()), starter);
         let home = root.join("home").to_string_lossy().into_owned();
         let mut env = crate::util::Env::new();
-        for (k, v) in [("HOME", home.as_str()), ("USERPROFILE", home.as_str()), ("IMPECCABLE_NO_UPDATE_CHECK", "1"), ("IMPECCABLE_NO_STALENESS_CHECK", "1")] {
+        for (k, v) in [("HOME", home.as_str()), ("USERPROFILE", home.as_str()), ("IMPECCABLE_NO_STALENESS_CHECK", "1")] {
             env.insert(k.to_string(), v.to_string());
         }
         let (mut io, cap) = impeccable_common::Io::captured("", project.clone(), env);
@@ -2084,6 +1974,8 @@ mod seeded_world_tests {
                 let out = boot(product, starter);
                 assert!(out.contains("an explicit request from the person for a redesign or a different world overrides this"), "{out}");
                 assert!(out.contains("follow the redesign flow in reference/new-work.md"), "{out}");
+                assert!(out.contains("Use a local copy of the `Reference image:`"), "{out}");
+                assert!(out.contains("Ask the user for approval before downloading"), "{out}");
             }
         }
     }

@@ -91,7 +91,11 @@ function stageShim(line = `${VERSION} ${ASSET} ${DIGEST}`) {
   fs.writeFileSync(path.join(dir, 'skill', 'scripts', 'engine-checksums.txt'), `# test manifest\n\n${line}\n`);
   fs.copyFileSync(PKG_PATH, path.join(dir, 'package.json'));
   fs.copyFileSync(path.join(REPO, 'cli', 'bin', 'cli.js'), path.join(dir, 'cli', 'bin', 'cli.js'));
-  return { dir, shim: path.join(dir, 'cli', 'bin', 'cli.js') };
+  const env = { ...process.env, HOME: dir, IMPECCABLE_HOME: dir, IMPECCABLE_DOWNLOAD_BASE: base };
+  delete env.IMPECCABLE_BIN;
+  delete env.IMPECCABLE_ONLINE;
+  delete env.IMPECCABLE_LAUNCHER_PROBE;
+  return { dir, shim: path.join(dir, 'cli', 'bin', 'cli.js'), env };
 }
 
 /**
@@ -116,7 +120,7 @@ function run(shim, args, env) {
  * `nodeOptions` and `exe` let a case pose as another platform.
  */
 async function runShim(args = ['engine-probe'], { line, cached, stamp, stampAge = 0, exe = 'impeccable', nodeOptions } = {}) {
-  const { dir, shim } = stageShim(line);
+  const { dir, shim, env } = stageShim(line);
   if (cached) {
     const bin = path.join(dir, 'bin', VERSION, exe);
     fs.mkdirSync(path.dirname(bin), { recursive: true });
@@ -129,8 +133,7 @@ async function runShim(args = ['engine-probe'], { line, cached, stamp, stampAge 
       }
     }
   }
-  const env = { ...process.env, IMPECCABLE_HOME: dir, IMPECCABLE_DOWNLOAD_BASE: base };
-  delete env.IMPECCABLE_BIN;
+  env.IMPECCABLE_ONLINE = '1';
   if (nodeOptions) env.NODE_OPTIONS = nodeOptions;
   return { ...(await run(shim, args, env)), home: dir };
 }
@@ -154,6 +157,18 @@ function cacheEntries(home) {
 describe('npm shim download verification', { skip: process.platform === 'win32' ? 'posix only' : false }, () => {
   const cachedEntries = [path.join(VERSION, 'impeccable'), path.join(VERSION, 'impeccable.verified')];
 
+  it('never downloads from an override alone or during a launcher probe', async () => {
+    const { dir, shim, env } = stageShim();
+    const offline = await run(shim, ['context'], env);
+    assert.equal(offline.status, 127, offline.stderr);
+    assert.match(offline.stderr, /IMPECCABLE_BIN.*IMPECCABLE_ONLINE=1/);
+    const probe = await run(shim, ['engine-probe'], { ...env, IMPECCABLE_ONLINE: '1', IMPECCABLE_LAUNCHER_PROBE: '1' });
+    assert.equal(probe.status, 127);
+    assert.equal(probe.stderr, '');
+    assert.deepEqual(requests, []);
+    assert.deepEqual(cacheEntries(dir), []);
+  });
+
   it('attributes GitHub storage outages to GitHub', async () => {
     const mock = "globalThis.fetch = async () => ({ ok: false, status: 504, url: 'https://release-assets.githubusercontent.com/asset' });";
     const res = await runShim([], { nodeOptions: `--import=data:text/javascript,${encodeURIComponent(mock)}` });
@@ -172,11 +187,16 @@ describe('npm shim download verification', { skip: process.platform === 'win32' 
   });
 
   it('caches and runs a download whose hash matches the manifest, and stamps it', async () => {
-    const res = await runShim(['hello']);
+    const { dir, shim, env } = stageShim();
+    const res = await run(shim, ['hello'], { ...env, IMPECCABLE_ONLINE: '1' });
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /fake-engine hello/);
+    assert.deepEqual(cacheEntries(dir), cachedEntries);
+
+    const offline = await run(shim, ['hello'], env);
+    assert.equal(offline.status, 127, 'a previous download does not opt future runs in');
+    assert.equal(offline.stdout, '');
     assert.deepEqual(requests, [ASSET_PATH]);
-    assert.deepEqual(cacheEntries(res.home), cachedEntries);
   });
 
   it('refuses before any request when the manifest has no line for the version', async () => {
@@ -276,24 +296,18 @@ describe('npm shim download verification', { skip: process.platform === 'win32' 
   });
 
   it('prefers IMPECCABLE_BIN and never downloads', async () => {
-    const { dir, shim } = stageShim();
+    const { dir, shim, env } = stageShim();
     const bin = path.join(dir, 'preinstalled');
     fs.writeFileSync(bin, '#!/bin/sh\necho "preinstalled $*"\n', { mode: 0o755 });
-    const res = await run(shim, ['hi'], {
-      ...process.env, IMPECCABLE_HOME: dir, IMPECCABLE_DOWNLOAD_BASE: base, IMPECCABLE_BIN: bin,
-    });
+    const res = await run(shim, ['hi'], { ...env, IMPECCABLE_BIN: bin });
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /preinstalled hi/);
     assert.deepEqual(requests, []);
     assert.deepEqual(cacheEntries(dir), []);
   });
 
-  // The precedence the download cases above depend on being absent: with the
-  // optional dependency installed, the shim never reaches the cache or the
-  // download. Those packages ship with every engine release, so a shim run
-  // from a tree that has them takes this arm instead.
-  it('prefers an installed platform package and never downloads', async () => {
-    const { dir, shim } = stageShim();
+  it('uses a platform package only online and prefers the local offline build', async () => {
+    const { dir, shim, env } = stageShim();
     const pkgDir = path.join(dir, 'node_modules', PLATFORM_PKG);
     fs.mkdirSync(path.join(pkgDir, 'bin'), { recursive: true });
     fs.writeFileSync(
@@ -305,11 +319,21 @@ describe('npm shim download verification', { skip: process.platform === 'win32' 
       '#!/bin/sh\necho "from-platform-package $*"\n',
       { mode: 0o755 },
     );
-    const env = { ...process.env, IMPECCABLE_HOME: dir, IMPECCABLE_DOWNLOAD_BASE: base };
-    delete env.IMPECCABLE_BIN;
-    const res = await run(shim, ['hi'], env);
+    const res = await run(shim, ['hi'], { ...env, IMPECCABLE_ONLINE: '1' });
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /from-platform-package hi/);
+
+    const homeBin = path.join(dir, '.impeccable', 'bin', 'impeccable');
+    fs.mkdirSync(path.dirname(homeBin), { recursive: true });
+    fs.writeFileSync(homeBin, '#!/bin/sh\necho impeccable-engine 1.0\n', { mode: 0o755 });
+    const stock = await run(shim, ['hi'], { ...env, IMPECCABLE_ONLINE: 'true' });
+    assert.equal(stock.status, 127, stock.stderr);
+    assert.equal(stock.stdout, '');
+
+    fs.writeFileSync(homeBin, '#!/bin/sh\nif [ "$*" = "engine-probe --offline" ]; then echo impeccable-offline 1.0; else echo local "$@"; fi\n');
+    const local = await run(shim, ['hi'], env);
+    assert.equal(local.status, 0, local.stderr);
+    assert.equal(local.stdout, 'local hi\n');
     assert.deepEqual(requests, []);
     assert.deepEqual(cacheEntries(dir), []);
   });

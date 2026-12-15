@@ -23,8 +23,7 @@ fn impeccable(env: &std::collections::HashMap<String, String>, args: &[&str]) ->
 fn a_script_signs_in_checks_and_signs_out() {
     // Catches: the non-interactive sign-in path (the rehearsal's) printing the link anywhere but alone on stdout.
     let fake = Fake::start();
-    let mut env = fake.env("cli-login");
-    env.insert("IMPECCABLE_NO_UPDATE_CHECK".into(), "1".into());
+    let env = fake.env("cli-login");
     // init's sign-in line reads `context`'s account line instead of a whoami call.
     let project = std::path::PathBuf::from(&env["IMPECCABLE_HOME"]).join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -44,6 +43,7 @@ fn a_script_signs_in_checks_and_signs_out() {
         .unwrap();
     browser(url.trim());
     assert!(child.wait().unwrap().success());
+    assert_eq!(fake.hits("/cli/v1/manifest"), 0, "login must not install a Pro engine");
 
     let out = impeccable(&env, &["whoami", "--json"]).output().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -58,6 +58,43 @@ fn a_script_signs_in_checks_and_signs_out() {
     assert!(!out.status.success());
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["signed_in"].as_bool(), Some(false));
+}
+
+#[test]
+fn ordinary_commands_use_cached_taste_without_account_or_update_requests() {
+    let fake = Fake::start();
+    fake.knobs.lock().unwrap().taste = true;
+    let mut env = fake.env("offline-commands");
+    let home = std::path::PathBuf::from(&env["IMPECCABLE_HOME"]);
+    impeccable_account::login(&env, &mut |url| browser(url), std::time::Duration::from_secs(10)).unwrap();
+    env.insert("IMPECCABLE_UPDATE_HOST".into(), fake.url.clone());
+    env.insert("OPENAI_API_KEY".into(), "test-key".into());
+    env.insert("IMPECCABLE_SKILL_DIR".into(), home.display().to_string());
+    std::fs::write(home.join("SKILL.md"), "---\nversion: 1.2.3\n---\n").unwrap();
+    std::fs::write(home.join("index.html"), "<p>hi</p>").unwrap();
+    // Old enough to trigger the former refresher, but fresh enough for offline use.
+    let cache = serde_json::json!({
+        "version": 1, "issuer": fake.url, "fetchedAt": fake::unix_now() - 120, "state": "ready",
+        "rules": [{"id": "one", "direction": "prefer", "text": "Use square corners."}]
+    });
+    std::fs::write(home.join("taste-web.json"), cache.to_string()).unwrap();
+    fake.route("GET", "/api/version", 200, vec![], r#"{"skills":"2.0.0"}"#);
+    let run = |args: &[&str]| {
+        let out = impeccable(&env, args).current_dir(&home).output().unwrap();
+        let findings = args[0] == "detect" && out.status.code() == Some(2);
+        assert!(out.status.success() || findings, "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let boot = run(&["context", "--focus", "web"]);
+    assert!(boot.contains("Prefer: Use square corners."), "{boot}");
+    assert!(!boot.contains("UPDATE_AVAILABLE"), "{boot}");
+    assert!(!boot.contains("IMAGE_GEN_AVAILABLE"), "{boot}");
+    run(&["detect", "--json", "index.html"]);
+    assert_eq!(run(&["--version"]), "1.2.3\n");
+    assert_eq!(run(&["pro-refresh", "--help"]), "Usage: impeccable pro-refresh\n");
+    for path in ["/api/version", "/cli/v1/taste", "/cli/v1/agents", "/cli/v1/manifest"] {
+        assert_eq!(fake.hits(path), 0, "unexpected request to {path}");
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 @echo off
 setlocal
-rem Impeccable launcher (Windows). Runs bin\windows-<arch>\impeccable.exe next
-rem to this file, else a cached or freshly downloaded engine binary.
+rem Impeccable launcher (Windows). Try the user's engine, then a sibling.
+rem Only with IMPECCABLE_ONLINE=1: the release cache, PATH, then a download.
 rem
 rem Structure notes (this file is exercised by dry parsing and string-level
 rem tests, not yet on a real Windows machine):
@@ -21,6 +21,7 @@ rem   the manifest digest and the binary's size and is not older than the
 rem   binary. On ARM64 the arm64 asset is tried first and the x64 asset is the
 rem   fallback (Windows on ARM runs x64 binaries), each only when the manifest
 rem   has a line for it.
+if defined IMPECCABLE_LAUNCHER_PROBE exit /b 127
 if not defined IMPECCABLE_SKILL_DIR set "IMPECCABLE_SKILL_DIR=%~dp0.."
 if not defined IMPECCABLE_SELF set "IMPECCABLE_SELF=%~f0"
 set "arch=x64"
@@ -32,30 +33,38 @@ set "run=%IMPECCABLE_BIN%"
 goto run
 :no_env_bin
 
+set "home_bin=%USERPROFILE%\.impeccable\bin\impeccable.exe"
+if not exist "%home_bin%" goto no_home_bin
+call :probe "%home_bin%"
+if not "%probe_ok%"=="1" goto no_home_bin
+set "run=%home_bin%"
+goto run
+:no_home_bin
+
 set "version="
 if exist "%~dp0VERSION" set /p version=<"%~dp0VERSION"
 set "bin=%~dp0bin\windows-%arch%\impeccable.exe"
 if not exist "%bin%" goto no_sibling
-if defined IMPECCABLE_LAUNCHER_PROBE goto sibling_ok
-if not defined version goto sibling_ok
 call :probe "%bin%"
+if not defined probe_ok goto sibling_failed
+if not defined version goto sibling_ok
 if "%probe_version%"=="%version%" goto sibling_ok
+:sibling_failed
+if not "%IMPECCABLE_ONLINE%"=="1" if not defined probe_version goto no_sibling
 if not defined probe_version set "probe_version=unknown"
-echo impeccable: skipping "%bin%": it reports engine %probe_version% but this skill pins %version%; delete it to stop this warning 1>&2
+echo impeccable: skipping "%bin%": it reports engine %probe_version% but this skill pins %version% 1>&2
 goto no_sibling
 :sibling_ok
 set "run=%bin%"
 goto run
 :no_sibling
 
-set "home_bin=%USERPROFILE%\.impeccable\bin\impeccable.exe"
-if not exist "%home_bin%" goto no_home_bin
-if defined IMPECCABLE_LAUNCHER_PROBE goto no_home_bin
-call :probe "%home_bin%"
-if not "%probe_ok%"=="1" goto no_home_bin
-set "run=%home_bin%"
-goto run
-:no_home_bin
+rem Release engines may make background requests. Even a PATH probe can
+rem trigger a download in an older npm shim.
+if "%IMPECCABLE_ONLINE%"=="1" goto online
+echo impeccable: no offline engine found. Install the offline build at "%home_bin%" or set IMPECCABLE_BIN. Set IMPECCABLE_ONLINE=1 to allow upstream engines and downloads. 1>&2
+exit /b 127
+:online
 
 if not defined IMPECCABLE_HOME set "IMPECCABLE_HOME=%USERPROFILE%\.impeccable"
 set "cached=%IMPECCABLE_HOME%\bin\%version%\impeccable.exe"
@@ -92,7 +101,6 @@ set "run=%cached%"
 goto run
 :no_cache
 
-if defined IMPECCABLE_LAUNCHER_PROBE goto download
 rem The first impeccable on PATH, resolved once so the probe and the run see
 rem the same file. A batch shim (npm writes impeccable.cmd) must run under
 rem call to return here (#1240), and call expands % in the arguments a second
@@ -117,9 +125,7 @@ exit /b %errorlevel%
 
 :download
 rem Last resort: fetch this version's binary from the release channel into
-rem the version-pinned user cache, verify it, then run it. Never inside
-rem another launcher's probe: fail fast and quiet instead.
-if defined IMPECCABLE_LAUNCHER_PROBE exit /b 127
+rem the version-pinned user cache, verify it, then run it.
 if not defined version goto fail
 call :read_expected
 if not defined expected if not defined expected_x64 goto no_checksum
@@ -290,25 +296,29 @@ exit /b 127
 exit /b %errorlevel%
 
 :probe
-rem Sets probe_ok=1 when %1 answers the engine handshake: prints
-rem "impeccable-engine <version>" and exits 0, and probe_version to that
-rem version. The 3.x npm CLI answers any unknown verb with "Unknown command",
-rem exit 1, so it never passes.
+rem Stock engines answer engine-probe, but ignore --offline. Require a
+rem distinct handshake before running an automatically discovered engine.
 rem The candidate runs under call: an npm .cmd shim run without it takes
 rem over this script and never returns (#1240).
 set "probe_ok="
 set "probe_version="
 set "probe_tmp=%TEMP%\impeccable-probe-%RANDOM%%RANDOM%.txt"
 set "IMPECCABLE_LAUNCHER_PROBE=1"
+if not "%IMPECCABLE_ONLINE%"=="1" goto probe_offline
 call "%~1" engine-probe >"%probe_tmp%" 2>nul
-set "probe_err=%ERRORLEVEL%"
-set "IMPECCABLE_LAUNCHER_PROBE="
-if not "%probe_err%"=="0" goto probe_done
+if not "%ERRORLEVEL%"=="0" goto probe_done
 findstr /b /c:"impeccable-engine" "%probe_tmp%" >nul 2>nul
+goto probe_result
+:probe_offline
+call "%~1" engine-probe --offline >"%probe_tmp%" 2>nul
+if not "%ERRORLEVEL%"=="0" goto probe_done
+findstr /b /c:"impeccable-offline " "%probe_tmp%" >nul 2>nul
+:probe_result
 if errorlevel 1 goto probe_done
-set "probe_ok=1"
 for /f "usebackq tokens=2" %%v in ("%probe_tmp%") do if not defined probe_version set "probe_version=%%v"
+if defined probe_version set "probe_ok=1"
 :probe_done
+set "IMPECCABLE_LAUNCHER_PROBE="
 del "%probe_tmp%" >nul 2>nul
 exit /b 0
 

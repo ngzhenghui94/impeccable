@@ -130,20 +130,11 @@ fn an_expired_lease_runs_the_open_rules() {
 }
 
 #[test]
-fn a_48_hour_lease_renews_in_its_last_day_not_on_every_scan() {
-    // Catches (decider, 10 Nov 2026: 48-hour leases): renewing whenever less than two
-    // days are left, so a 48-hour lease asks the service again every ten minutes.
+fn explicit_refresh_reuses_a_lease_with_more_than_a_day_left() {
     let s = setup("renew-window");
-    let exp = unix_now() + 2 * DAY;
-    ready(&s, b"pro build", exp);
-    let renew = |at: u64| match decide(&s.account, &s.keys, at) {
-        Decision::Pro { renew, .. } => renew,
-        other => panic!("expected Pro, got {other:?}"),
-    };
-    assert!(!renew(exp - 2 * DAY + 3600), "47 hours left: no renewal yet");
-    assert!(!renew(exp - DAY - 60), "just over a day left: still none");
-    assert!(renew(exp - DAY + 60), "under a day left: renew");
-    assert!(renew(exp - 3600), "last hour: renew");
+    ready(&s, b"pro build", unix_now() + 2 * DAY);
+    assert!(matches!(refresh(&s.account, &s.keys), Refreshed::Ready { .. }));
+    assert_eq!(s.fake.hits("/cli/v1/lease"), 1);
 }
 
 #[test]
@@ -315,7 +306,7 @@ fn whoami_seeing_pro_clears_a_stale_not_entitled_answer() {
     assert_eq!(whoami(&s.env), 0);
     assert!(matches!(
         decide(&s.account, &s.keys, unix_now()),
-        Decision::Open { why: Some(WHY_NOT_READY), renew: true }
+        Decision::Open { why: Some(WHY_NOT_READY) }
     ));
 }
 
@@ -331,17 +322,6 @@ fn an_answer_about_an_earlier_sign_in_leaves_the_current_one_alone() {
     let current = impeccable_account::store::Store::new(&s.account).state().unwrap().login;
     impeccable_account::pro::settle(&s.account, current, false);
     assert!(matches!(decide(&s.account, &s.keys, unix_now()), Decision::Open { why: Some(WHY_NOT_ENTITLED), .. }));
-}
-
-#[test]
-fn whoami_keeps_the_retry_clock_when_there_was_no_denial() {
-    // Catches (review, Greptile): every whoami deleting the retry clocks, so a failing Pro install retries on every scan.
-    let s = setup("whoami-keeps-clock");
-    let install = s.account.dir().join(format!("pro/{}-{}", impeccable_account::pro::ENGINE, impeccable_account::pro::target()));
-    std::fs::create_dir_all(&install).unwrap();
-    std::fs::write(install.join("attempt"), unix_now().to_string()).unwrap();
-    assert_eq!(whoami(&s.env), 0);
-    assert!(install.join("attempt").exists(), "no earlier denial, so the clock stays");
 }
 
 #[test]

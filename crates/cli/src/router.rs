@@ -32,36 +32,11 @@ pub fn run(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             io.err(&format!("{message}\n"));
             return 1;
         }
-    }
-    // A small allowlist excludes every hook and internal verb. All I/O beyond
-    // the cheap gates belongs to a detached process.
-    if matches!(
-        verb,
-        "context"
-            | "detect"
-            | "doctor"
-            | "whoami"
-            | "agents"
-            | "skills"
-            | "install"
-            | "update"
-            | "check"
-    ) {
-        let focus = if verb == "context" {
-            impeccable_context::taste::request_focus(rest, io)
-        } else if verb == "detect" {
-            let target = rest.iter().find(|a| !a.starts_with('-'));
-            let args = target.map(|t| vec!["--target".into(), t.clone()]).unwrap_or_default();
-            impeccable_context::taste::request_focus(&args, io)
-        } else { None };
+        // Only apply cached repository rules when the local origin matches.
         if let Some(repo) = impeccable_account::repo::github_repository(&io.cwd.to_string_lossy()) {
             io.env.insert("IMPECCABLE_TASTE_REPOSITORY".into(), repo);
         } else {
             io.env.remove("IMPECCABLE_TASTE_REPOSITORY");
-        }
-        schedule_taste(io, focus);
-        if verb == "context" {
-            crate::switch_sync::schedule(io);
         }
     }
     match verb {
@@ -84,7 +59,8 @@ pub fn run(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         // candidate found on PATH or in the unversioned user cache. Kept out
         // of --help on purpose; not part of the user-facing contract.
         "engine-probe" => {
-            io.out(&format!("impeccable-engine {VERSION}\n"));
+            let marker = if rest == ["--offline"] { "impeccable-offline" } else { "impeccable-engine" };
+            io.out(&format!("{marker} {VERSION}\n"));
             0
         }
         "motion-capture" => impeccable_browser::motion::run(rest, io),
@@ -113,7 +89,6 @@ pub fn run(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         "taste" => impeccable_account::taste::run(rest, io),
         "taste-refresh" => impeccable_account::taste::run_refresh(rest, io),
         "world" => impeccable_account::world::run(rest, io),
-        // Background Pro renewal (pro dispatch spawns it). Not in --help.
         "pro-refresh" => impeccable_account::pro::run_refresh(rest, io),
         "skills" => {
             let code = impeccable_skills::run(rest, io);
@@ -291,13 +266,6 @@ fn report_json(args: &[String], io: &mut Io, verb: fn(&[String], &mut Io) -> i32
     code
 }
 
-/// Fetch the person's taste in the background when its cache is stale (`impeccable_account::taste`).
-fn schedule_taste(io: &Io, focus: Option<&str>) {
-    if impeccable_account::taste::wanted_for(io, focus) {
-        impeccable_common::proc::spawn_refresh_args(io, &io.cwd, "taste-refresh", &focus.map(|f| vec!["--focus", f]).unwrap_or_default());
-    }
-}
-
 /// Lets Chrome start the browser relay (REN-2053): the launcher and each present browser's host manifest. Install
 /// prints what changed; a failure is named and never fails it. `args` are the verb's own: asking for
 /// help changes nothing.
@@ -410,6 +378,18 @@ fn url_engine() -> &'static impeccable_browser::BrowserEngine {
 
 #[cfg(test)]
 mod verb_tests {
+    #[test]
+    fn offline_probe_distinguishes_the_fork_without_changing_the_plain_probe() {
+        for (args, marker) in [
+            (vec!["engine-probe".into()], "impeccable-engine"),
+            (vec!["engine-probe".into(), "--offline".into()], "impeccable-offline"),
+        ] {
+            let (mut io, cap) = impeccable_common::Io::captured("", std::env::temp_dir(), Default::default());
+            assert_eq!(super::run(&args, &mut io, super::InstalledPack::NONE), 0);
+            assert_eq!(String::from_utf8_lossy(&cap.stdout.borrow()), format!("{marker} {}\n", super::VERSION));
+        }
+    }
+
     #[test]
     fn taste_refresh_is_a_known_internal_verb() {
         assert!(super::KNOWN_VERBS.contains(&"taste-refresh"));
